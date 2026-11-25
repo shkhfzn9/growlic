@@ -26,6 +26,7 @@ export interface IMenuItem {
   trackInventory?: boolean;
   stockQuantity?: number;
   lowStockThreshold?: number;
+  isFavorite?: boolean;
   createdAt?: string;
   updatedAt?: string;
 }

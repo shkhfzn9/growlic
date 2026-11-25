@@ -217,6 +217,34 @@ export async function toggleMenuItemAvailability(id: string, available: boolean)
 }
 
 /**
+ * Server action to pin/unpin a menu item as a POS favorite for quick counter ordering.
+ *
+ * @param id The database ID string of the target item.
+ * @param isFavorite The target favorite state to set.
+ * @returns Serialized, plain updated menu item object.
+ */
+export async function toggleMenuItemFavorite(id: string, isFavorite: boolean) {
+  try {
+    const admin = await checkAdminAuth();
+    const [canManageOrders, canEditMenu] = await Promise.all([
+      can('manage_orders', admin.token, admin.restaurantId),
+      can('edit_menu', admin.token, admin.restaurantId),
+    ]);
+    if (!canManageOrders && !canEditMenu) {
+      throw new Error('Forbidden: Insufficient permissions to update POS favorites');
+    }
+
+    const item = await menuService.toggleMenuItemFavorite(id, admin.restaurantId, isFavorite);
+    revalidatePath('/admin/orders/new');
+    return JSON.parse(JSON.stringify(item));
+  } catch (error) {
+    console.error('Error toggling menu item favorite action:', error);
+    const message = error instanceof Error ? error.message : 'Failed to toggle item favorite';
+    throw new Error(message);
+  }
+}
+
+/**
  * Server action to delete a menu item from the store.
  * Triggers Next.js page revalidation.
  * 

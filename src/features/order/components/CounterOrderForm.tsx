@@ -5,7 +5,7 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useSelector } from 'react-redux';
 import { RootState } from '@/redux/store';
-import { getMenuItems } from '@/actions/menu';
+import { getMenuItems, toggleMenuItemFavorite } from '@/actions/menu';
 import { getRestaurantDetails } from '@/actions/auth';
 import { createCounterOrderAction } from '@/actions/orders';
 import { isValidPhoneNumber, generateWhatsAppOrderLink } from '@/lib/whatsappService';
@@ -26,10 +26,12 @@ import {
   MessageSquare,
   Sparkles,
   RefreshCw,
+  Heart,
 } from 'lucide-react';
 
 import { getVocabulary } from '@/config/businessVocabulary';
 import { getCachedPosMenu, setCachedPosMenu, prependOrderToCache } from '../services/orderClientCache';
+import { filterAndPinPosMenuItems, getFavoritePosMenuItems } from '../services/posMenuFavorites';
 import { normalizeCustomerPhone } from '@/lib/phoneUtils';
 import { getPreloadCustomersAction, lookupCustomerByPhoneAction } from '@/actions/customers';
 import {
@@ -46,6 +48,7 @@ interface MenuItem {
   category: string;
   image?: string;
   available?: boolean;
+  isFavorite?: boolean;
 }
 
 interface CartItem {
@@ -104,6 +107,38 @@ export default function CounterOrderForm() {
   const [refreshingMenu, setRefreshingMenu] = useState(false);
   const [error, setError] = useState('');
   const [successOrder, setSuccessOrder] = useState<any | null>(null);
+  const pendingFavoriteIdsRef = React.useRef<Set<string>>(new Set());
+
+  const handleToggleFavorite = async (item: MenuItem) => {
+    if (pendingFavoriteIdsRef.current.has(item._id)) return;
+    const nextFavorite = !item.isFavorite;
+    pendingFavoriteIdsRef.current.add(item._id);
+
+    const applyFavoriteState = (targetState: boolean) => {
+      setMenuItems((prev) => {
+        const updated = prev.map((m) =>
+          m._id === item._id ? { ...m, isFavorite: targetState } : m
+        );
+        const latestCache = getCachedPosMenu();
+        setCachedPosMenu(updated, latestCache?.details ?? cachedPos?.details);
+        return updated;
+      });
+    };
+
+    // Optimistic instant toggle
+    applyFavoriteState(nextFavorite);
+
+    try {
+      await toggleMenuItemFavorite(item._id, nextFavorite);
+    } catch (err) {
+      // Revert on server failure
+      applyFavoriteState(!nextFavorite);
+      console.error('Failed to update favorite item:', err);
+      setError('Could not save favorite status. Please try again.');
+    } finally {
+      pendingFavoriteIdsRef.current.delete(item._id);
+    }
+  };
 
   const handleRefreshMenu = async () => {
     if (!auth.restaurantId || refreshingMenu) return;
@@ -268,18 +303,18 @@ export default function CounterOrderForm() {
     return Array.from(set);
   }, [menuItems]);
 
-  // Filtered menu items
-  const filteredItems = useMemo(() => {
-    return menuItems.filter((item) => {
-      const matchesSearch =
-        !searchQuery.trim() ||
-        item.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        item.category.toLowerCase().includes(searchQuery.toLowerCase());
-      const matchesCategory =
-        selectedCategory === 'all' || item.category.toLowerCase() === selectedCategory.toLowerCase();
-      return matchesSearch && matchesCategory;
-    });
-  }, [menuItems, searchQuery, selectedCategory]);
+  // Favorite menu items (all + search-filtered)
+  const favoriteItems = useMemo(() => getFavoritePosMenuItems(menuItems), [menuItems]);
+  const filteredFavorites = useMemo(
+    () => getFavoritePosMenuItems(menuItems, searchQuery),
+    [menuItems, searchQuery]
+  );
+
+  // Filtered menu items with favorites pinned at top
+  const filteredItems = useMemo(
+    () => filterAndPinPosMenuItems(menuItems, searchQuery, selectedCategory),
+    [menuItems, searchQuery, selectedCategory]
+  );
 
   // Cart Calculations
   const subtotal = useMemo(() => {
@@ -605,7 +640,7 @@ export default function CounterOrderForm() {
               <button
                 type="button"
                 onClick={() => setSelectedCategory('all')}
-                className={`px-3 py-1.5 text-xs font-bold rounded-xl whitespace-nowrap transition-colors ${
+                className={`px-3 py-1.5 text-xs font-bold rounded-xl whitespace-nowrap transition-colors cursor-pointer ${
                   selectedCategory === 'all'
                     ? 'bg-gray-900 text-white shadow-xs'
                     : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
@@ -613,12 +648,30 @@ export default function CounterOrderForm() {
               >
                 All Items ({menuItems.length})
               </button>
+              <button
+                type="button"
+                onClick={() => setSelectedCategory('favorites')}
+                className={`px-3 py-1.5 text-xs font-bold rounded-xl whitespace-nowrap transition-colors inline-flex items-center gap-1.5 cursor-pointer ${
+                  selectedCategory === 'favorites'
+                    ? 'bg-rose-600 text-white shadow-xs'
+                    : 'bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100'
+                }`}
+              >
+                <Heart
+                  className={`w-3.5 h-3.5 ${
+                    selectedCategory === 'favorites'
+                      ? 'fill-white text-white'
+                      : 'fill-rose-500 text-rose-500'
+                  }`}
+                />
+                <span>Favorites ({favoriteItems.length})</span>
+              </button>
               {categories.map((cat) => (
                 <button
                   type="button"
                   key={cat}
                   onClick={() => setSelectedCategory(cat)}
-                  className={`px-3 py-1.5 text-xs font-bold rounded-xl whitespace-nowrap transition-colors capitalize ${
+                  className={`px-3 py-1.5 text-xs font-bold rounded-xl whitespace-nowrap transition-colors capitalize cursor-pointer ${
                     selectedCategory.toLowerCase() === cat.toLowerCase()
                       ? 'bg-red-600 text-white shadow-xs'
                       : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
@@ -630,74 +683,83 @@ export default function CounterOrderForm() {
             </div>
           </div>
 
-          {/* Menu Items Grid */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3 max-h-[65vh] sm:max-h-[580px] lg:max-h-[640px] overflow-y-auto pr-1">
-            {filteredItems.map((item) => {
-              const inCart = cart.find((i) => i.menuItemId === item._id);
-              return (
-                <div
-                  key={item._id}
-                  className={`bg-white border rounded-2xl p-3 flex flex-col justify-between gap-3 shadow-xs hover:border-red-400 transition-all ${
-                    inCart ? 'border-red-400 ring-1 ring-red-400/30' : 'border-gray-200'
-                  }`}
-                >
-                  <div>
-                    <div className="flex justify-between items-start gap-2">
-                      <span className="text-[10px] font-black text-gray-400 uppercase tracking-wider">
-                        {item.category}
-                      </span>
-                      {inCart && (
-                        <span className="text-[10px] font-black bg-red-100 text-red-800 px-2 py-0.5 rounded-full">
-                          {inCart.quantity} in ticket
-                        </span>
-                      )}
-                    </div>
-                    <h4 className="font-extrabold text-xs text-gray-900 mt-1 leading-snug line-clamp-2">
-                      {item.name}
-                    </h4>
+          {/* Pinned Favorites Section (always at top of All Items view) */}
+          {selectedCategory === 'all' && (
+            filteredFavorites.length > 0 ? (
+              <div className="bg-rose-50/70 border border-rose-200 rounded-2xl p-3.5 shadow-2xs flex flex-col gap-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="w-6 h-6 rounded-lg bg-rose-100 text-rose-600 flex items-center justify-center">
+                      <Heart className="w-3.5 h-3.5 fill-rose-500 text-rose-500" />
+                    </span>
+                    <h3 className="text-xs font-black uppercase tracking-wider text-rose-950">
+                      Favorites
+                    </h3>
+                    <span className="text-[10px] font-black bg-rose-200/80 text-rose-900 px-2 py-0.5 rounded-full">
+                      {filteredFavorites.length}
+                    </span>
                   </div>
-
-                  <div className="flex items-center justify-between pt-2 border-t border-gray-100">
-                    <span className="font-black text-sm text-red-600">₹{item.price}</span>
-                    {inCart ? (
-                      <div className="flex items-center bg-gray-900 text-white rounded-xl p-0.5 shadow-xs">
-                        <button
-                          type="button"
-                          onClick={() => handleUpdateQuantity(item._id, -1)}
-                          className="w-7 h-7 rounded-lg flex items-center justify-center hover:bg-red-600 text-gray-200 hover:text-white transition-colors cursor-pointer active:scale-90"
-                          title="Decrease quantity"
-                          aria-label={`Decrease quantity of ${item.name}`}
-                        >
-                          <Minus className="w-3.5 h-3.5" />
-                        </button>
-                        <span className="w-7 text-center font-black text-xs text-white select-none">
-                          {inCart.quantity}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => handleAddToCart(item)}
-                          className="w-7 h-7 rounded-lg flex items-center justify-center hover:bg-red-600 text-gray-200 hover:text-white transition-colors cursor-pointer active:scale-90"
-                          title="Increase quantity"
-                          aria-label={`Increase quantity of ${item.name}`}
-                        >
-                          <Plus className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => handleAddToCart(item)}
-                        className="px-3 py-1.5 bg-gray-900 hover:bg-red-600 text-white text-xs font-bold rounded-xl flex items-center gap-1 transition-colors cursor-pointer shadow-xs active:scale-95"
-                      >
-                        <Plus className="w-3.5 h-3.5" />
-                        <span>Add</span>
-                      </button>
-                    )}
-                  </div>
+                  <span className="text-[11px] font-semibold text-rose-700">
+                    Pinned at top for quick add
+                  </span>
                 </div>
-              );
-            })}
-          </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-2.5 max-h-[260px] overflow-y-auto pr-1">
+                  {filteredFavorites.map((item) => (
+                    <CounterMenuItemCard
+                      key={`fav-${item._id}`}
+                      item={item}
+                      inCart={cart.find((i) => i.menuItemId === item._id)}
+                      onAdd={handleAddToCart}
+                      onUpdateQuantity={handleUpdateQuantity}
+                      onToggleFavorite={handleToggleFavorite}
+                    />
+                  ))}
+                </div>
+              </div>
+            ) : !searchQuery.trim() ? (
+              <div className="bg-rose-50/50 border border-dashed border-rose-200 rounded-2xl px-4 py-2.5 flex items-center gap-2 text-xs text-rose-800 font-medium">
+                <Heart className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+                <span>
+                  <strong className="font-bold">Favorites:</strong> Click the heart icon on any dish below to pin it at the top for quick counter ordering.
+                </span>
+              </div>
+            ) : null
+          )}
+
+          {/* Menu Items Grid */}
+          {filteredItems.length === 0 ? (
+            <div className="bg-white border border-gray-200 rounded-2xl p-8 text-center text-gray-500 text-xs font-medium flex flex-col items-center gap-2">
+              <Heart className="w-6 h-6 text-gray-300" />
+              <span>
+                {selectedCategory === 'favorites' && favoriteItems.length === 0
+                  ? 'No favorite items yet. Click the heart icon on any dish to pin it here.'
+                  : 'No matching items found.'}
+              </span>
+            </div>
+          ) : (
+            <div className="flex flex-col gap-2">
+              {selectedCategory === 'all' && filteredFavorites.length > 0 && (
+                <div className="flex items-center justify-between px-1">
+                  <span className="text-[11px] font-black uppercase tracking-wider text-gray-500">
+                    All Menu Items ({filteredItems.length})
+                  </span>
+                </div>
+              )}
+              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3 max-h-[65vh] sm:max-h-[540px] lg:max-h-[600px] overflow-y-auto pr-1">
+                {filteredItems.map((item) => (
+                  <CounterMenuItemCard
+                    key={item._id}
+                    item={item}
+                    inCart={cart.find((i) => i.menuItemId === item._id)}
+                    onAdd={handleAddToCart}
+                    onUpdateQuantity={handleUpdateQuantity}
+                    onToggleFavorite={handleToggleFavorite}
+                  />
+                ))}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Right Column: Customer Details & Order Ticket (4-5 Columns on desktop, toggled on mobile) */}
@@ -1003,6 +1065,111 @@ export default function CounterOrderForm() {
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+interface CounterMenuItemCardProps {
+  item: MenuItem;
+  inCart?: CartItem;
+  onAdd: (item: MenuItem) => void;
+  onUpdateQuantity: (menuItemId: string, delta: number) => void;
+  onToggleFavorite: (item: MenuItem) => void;
+}
+
+/**
+ * Reusable POS dish card with quick-add/quantity controls and favorite heart toggle.
+ */
+function CounterMenuItemCard({
+  item,
+  inCart,
+  onAdd,
+  onUpdateQuantity,
+  onToggleFavorite,
+}: CounterMenuItemCardProps) {
+  return (
+    <div
+      className={`bg-white border rounded-2xl p-3 flex flex-col justify-between gap-3 shadow-xs hover:border-red-400 transition-all ${
+        inCart ? 'border-red-400 ring-1 ring-red-400/30' : 'border-gray-200'
+      }`}
+    >
+      <div>
+        <div className="flex justify-between items-start gap-2">
+          <span className="text-[10px] font-black text-gray-400 uppercase tracking-wider truncate">
+            {item.category}
+          </span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {inCart && (
+              <span className="text-[10px] font-black bg-red-100 text-red-800 px-2 py-0.5 rounded-full whitespace-nowrap">
+                {inCart.quantity} in ticket
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => onToggleFavorite(item)}
+              aria-label={
+                item.isFavorite
+                  ? `Remove ${item.name} from favorites`
+                  : `Add ${item.name} to favorites`
+              }
+              aria-pressed={Boolean(item.isFavorite)}
+              title={item.isFavorite ? 'Remove from favorites' : 'Add to favorites'}
+              className={`w-7 h-7 rounded-lg flex items-center justify-center transition-all cursor-pointer active:scale-90 ${
+                item.isFavorite
+                  ? 'bg-rose-50 text-rose-600 hover:bg-rose-100'
+                  : 'text-gray-300 hover:text-rose-500 hover:bg-rose-50'
+              }`}
+            >
+              <Heart
+                className={`w-4 h-4 ${
+                  item.isFavorite ? 'fill-rose-500 text-rose-500' : ''
+                }`}
+              />
+            </button>
+          </div>
+        </div>
+        <h4 className="font-extrabold text-xs text-gray-900 mt-1 leading-snug line-clamp-2">
+          {item.name}
+        </h4>
+      </div>
+
+      <div className="flex items-center justify-between pt-2 border-t border-gray-100">
+        <span className="font-black text-sm text-red-600">₹{item.price}</span>
+        {inCart ? (
+          <div className="flex items-center bg-gray-900 text-white rounded-xl p-0.5 shadow-xs">
+            <button
+              type="button"
+              onClick={() => onUpdateQuantity(item._id, -1)}
+              className="w-7 h-7 rounded-lg flex items-center justify-center hover:bg-red-600 text-gray-200 hover:text-white transition-colors cursor-pointer active:scale-90"
+              title="Decrease quantity"
+              aria-label={`Decrease quantity of ${item.name}`}
+            >
+              <Minus className="w-3.5 h-3.5" />
+            </button>
+            <span className="w-7 text-center font-black text-xs text-white select-none">
+              {inCart.quantity}
+            </span>
+            <button
+              type="button"
+              onClick={() => onAdd(item)}
+              className="w-7 h-7 rounded-lg flex items-center justify-center hover:bg-red-600 text-gray-200 hover:text-white transition-colors cursor-pointer active:scale-90"
+              title="Increase quantity"
+              aria-label={`Increase quantity of ${item.name}`}
+            >
+              <Plus className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => onAdd(item)}
+            className="px-3 py-1.5 bg-gray-900 hover:bg-red-600 text-white text-xs font-bold rounded-xl flex items-center gap-1 transition-colors cursor-pointer shadow-xs active:scale-95"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Add</span>
+          </button>
+        )}
+      </div>
     </div>
   );
 }

@@ -41,6 +41,7 @@ export function normalizeMenuItem(doc: any): IMenuItem {
     trackInventory: plain.trackInventory || false,
     stockQuantity: plain.stockQuantity !== undefined ? plain.stockQuantity : -1,
     lowStockThreshold: plain.lowStockThreshold ?? 5,
+    isFavorite: Boolean(plain.isFavorite),
     createdAt: plain.createdAt ? new Date(plain.createdAt).toISOString() : undefined,
     updatedAt: plain.updatedAt ? new Date(plain.updatedAt).toISOString() : undefined,
   };

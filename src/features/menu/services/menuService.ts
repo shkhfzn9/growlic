@@ -134,6 +134,25 @@ export async function toggleMenuItemAvailability(id: string, restaurantId: strin
 }
 
 /**
+ * Toggles whether a menu item is pinned as a POS counter favorite.
+ *
+ * @param id The database ID string of the target menu item.
+ * @param restaurantId The active restaurant slug of the administrator.
+ * @param isFavorite Target favorite status.
+ * @returns The updated, normalized menu item object.
+ */
+export async function toggleMenuItemFavorite(id: string, restaurantId: string, isFavorite: boolean) {
+  if (!id) {
+    throw new ValidationError('Item ID is required');
+  }
+  const item = await menuRepo.findById(restaurantId, id);
+  if (!item || item.restaurantId !== restaurantId) {
+    throw new NotFoundError('Unauthorized or item not found');
+  }
+  return menuRepo.update(restaurantId, id, { isFavorite: Boolean(isFavorite) });
+}
+
+/**
  * Deletes a menu item after checking security and tenant ownership.
  * 
  * @param id The target menu item ID string.

@@ -28,6 +28,7 @@ export interface IMenu extends Document {
   trackInventory?: boolean;
   stockQuantity?: number;
   lowStockThreshold?: number;
+  isFavorite?: boolean;
 }
 
 const MenuSchema: Schema = new Schema<IMenu>(
@@ -58,6 +59,7 @@ const MenuSchema: Schema = new Schema<IMenu>(
     trackInventory: { type: Boolean, default: false },
     stockQuantity: { type: Number, default: -1 },
     lowStockThreshold: { type: Number, default: 5 },
+    isFavorite: { type: Boolean, default: false },
   },
   { timestamps: true }
 );
