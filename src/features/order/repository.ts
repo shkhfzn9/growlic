@@ -78,6 +78,7 @@ export function normalizeOrder(doc: any): IOrder {
  * @returns The newly created and normalized IOrder object.
  */
 export async function create(data: {
+  _id?: string;
   restaurantId: string;
   customerName: string;
   customerPhone: string;
@@ -110,13 +111,16 @@ export async function create(data: {
   trackingToken?: string;
 }, options?: { session?: any }): Promise<IOrder> {
   await dbConnect();
-  const cleanData = {
+  const cleanData: Record<string, any> = {
     ...data,
     restaurantId: sanitizeTenantId(data.restaurantId),
     source: data.source || 'qr_scan',
     placed_at: data.placed_at || new Date(),
     trackingToken: data.trackingToken || crypto.randomBytes(16).toString('hex'),
   };
+  if (cleanData._id && !/^[0-9a-fA-F]{24}$/.test(String(cleanData._id))) {
+    delete cleanData._id;
+  }
   const docs = await Order.create([cleanData], options?.session ? { session: options.session } : undefined);
   const doc = Array.isArray(docs) ? docs[0] : docs;
   return normalizeOrder(doc);

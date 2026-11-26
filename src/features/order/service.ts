@@ -6,8 +6,11 @@ import * as discountTierRepo from '@/features/menu/repositories/discountTierRepo
 import { NotFoundError, ValidationError } from '@/shared/errors';
 import { IOrder } from './types';
 import { validateCreateOrderPayload, validateOrderId, validateRestaurantId } from './validation';
-import { getAdminByRestaurantId } from '@/features/auth';
+import { getAdminByRestaurantId, IAdmin } from '@/features/auth';
 import { sendNewOrderPush, sendStaffCallPush } from '@/lib/send-push';
+import { normalizePhoneNumber, isValidPhoneNumber } from '@/lib/whatsappService';
+import { orderTelemetry } from '@/lib/orderTelemetry';
+import { logAction } from '@/features/audit';
 
 export const ALLOWED_STATUS_TRANSITIONS: Record<string, string[]> = {
   received: ['accepted', 'confirmed', 'scheduled', 'in_progress', 'preparing', 'ready', 'completed', 'cancelled', 'rejected'],
@@ -58,12 +61,19 @@ export async function createOrder(data: {
   ready_at?: Date;
   prep_duration_seconds?: number;
   appointmentDetails?: IOrder['appointmentDetails'];
+  preloadedAdmin?: IAdmin;
+  clientOrderId?: string;
 }): Promise<IOrder> {
   validateCreateOrderPayload(data);
   const { customerName, customerPhone, customerOldPhone, tableId, orderType, paymentMode, items, notes, appointmentDetails } = data;
   const restaurantId = orderRepo.sanitizeTenantId(data.restaurantId);
 
-  const admin = await getAdminByRestaurantId(restaurantId);
+  const itemIds = items.map((i) => i.menuItemId);
+  const [admin, dbItems] = await Promise.all([
+    data.preloadedAdmin ? Promise.resolve(data.preloadedAdmin) : getAdminByRestaurantId(restaurantId),
+    menuRepo.findByIds(restaurantId, itemIds),
+  ]);
+
   if (!admin) {
     throw new NotFoundError(`Restaurant tenant '${restaurantId}' not found`);
   }
@@ -79,8 +89,6 @@ export async function createOrder(data: {
   const validatedItems: IOrder['items'] = [];
   let calculatedSubtotal = 0;
 
-  const itemIds = items.map((i) => i.menuItemId);
-  const dbItems = await menuRepo.findByIds(restaurantId, itemIds);
   const dbItemsMap = new Map(dbItems.map((dbItem) => [dbItem._id, dbItem]));
 
   for (const item of items) {
@@ -181,7 +189,7 @@ export async function createOrder(data: {
     }
   }
 
-  // 2. Handle profile updates if they override their cached details
+  // 2. Handle profile updates if customer explicitly switched phone number
   if (trimmedOldPhone && trimmedOldPhone !== trimmedPhone) {
     const oldCustomer = await customerRepo.findByPhone(restaurantId, trimmedOldPhone);
     if (oldCustomer) {
@@ -191,18 +199,18 @@ export async function createOrder(data: {
         await orderRepo.updateOrdersCustomerDetails(restaurantId, trimmedOldPhone, trimmedName, trimmedPhone);
       }
     }
-  } else {
-    const existingCustomer = await customerRepo.findByPhone(restaurantId, trimmedPhone);
-    if (existingCustomer && existingCustomer.name !== trimmedName) {
-      await customerRepo.updateName(restaurantId, existingCustomer._id, trimmedName);
-      await orderRepo.updateOrdersCustomerName(restaurantId, trimmedPhone, trimmedName);
-    }
   }
 
   // 3. Create order with Atomic DB Index Protection against race conditions
+  const validClientOrderId =
+    data.clientOrderId && /^[0-9a-fA-F]{24}$/.test(data.clientOrderId)
+      ? data.clientOrderId
+      : undefined;
+
   let order: IOrder;
   try {
     order = await orderRepo.create({
+      ...(validClientOrderId ? { _id: validClientOrderId } : {}),
       restaurantId,
       customerName: trimmedName,
       customerPhone: trimmedPhone,
@@ -224,6 +232,13 @@ export async function createOrder(data: {
     });
   } catch (createErr: any) {
     if (createErr?.code === 11000 || createErr?.message?.includes('E11000')) {
+      // Idempotent retry: if clientOrderId already exists for this tenant, return it cleanly
+      if (validClientOrderId && (createErr?.keyPattern?._id || createErr?.message?.includes('_id_'))) {
+        const existingOrder = await orderRepo.findById(restaurantId, validClientOrderId);
+        if (existingOrder) {
+          return existingOrder;
+        }
+      }
       throw new Error('This appointment slot with the selected specialist is already booked. Please choose another time slot.');
     }
     throw createErr;
@@ -262,6 +277,87 @@ export async function createOrder(data: {
   } catch (pushError) {
     console.error('[ORDER_SERVICE_PUSH_ERROR] Failed to query restaurant admin settings for push:', pushError);
   }
+
+  return order;
+}
+
+export interface CounterOrderInput {
+  clientOrderId?: string;
+  customerPhone: string;
+  customerName?: string;
+  orderType?: 'dine_in' | 'takeaway' | 'delivery';
+  paymentMode?: 'cash' | 'online' | 'credit';
+  tableId?: string;
+  items: Array<{
+    menuItemId: string;
+    quantity: number;
+  }>;
+  notes?: string;
+  markReadyDirectly?: boolean;
+  appointmentDetails?: {
+    bookingDate?: string;
+    bookingTime?: string;
+    specialistId?: string;
+    specialistName?: string;
+    userNotes?: string;
+  };
+  initialStatus?: 'received' | 'accepted' | 'confirmed' | 'in_progress' | 'preparing' | 'ready';
+}
+
+/**
+ * Shared fast-path counter order creator used by both the server action and API route.
+ * Validates phone, creates the order with preloaded admin profile, and dispatches telemetry/audit in background.
+ */
+export async function createCounterOrder(
+  admin: IAdmin,
+  data: CounterOrderInput
+): Promise<IOrder> {
+  const rawPhone = (data.customerPhone || '').trim();
+  if (!isValidPhoneNumber(rawPhone)) {
+    throw new ValidationError('Invalid phone number format. Please provide a valid 10-15 digit phone number.');
+  }
+  const cleanPhone = normalizePhoneNumber(rawPhone);
+  const now = new Date();
+  const isReady = !!data.markReadyDirectly;
+  const resolvedStatus: IOrder['status'] = isReady ? 'ready' : (data.initialStatus || 'received');
+
+  const appointmentDetails =
+    data.appointmentDetails?.bookingDate && data.appointmentDetails?.bookingTime
+      ? {
+          bookingDate: data.appointmentDetails.bookingDate,
+          bookingTime: data.appointmentDetails.bookingTime,
+          specialistId: data.appointmentDetails.specialistId || '',
+          specialistName: data.appointmentDetails.specialistName || '',
+          userNotes: data.appointmentDetails.userNotes || '',
+        }
+      : undefined;
+
+  const order = await createOrder({
+    clientOrderId: data.clientOrderId,
+    restaurantId: admin.restaurantId,
+    customerName: data.customerName?.trim() || 'Walk-in Customer',
+    customerPhone: cleanPhone,
+    orderType: data.orderType || 'takeaway',
+    paymentMode: data.paymentMode || 'cash',
+    tableId: data.tableId || undefined,
+    items: data.items,
+    notes: data.notes || '',
+    source: 'admin_counter',
+    status: resolvedStatus,
+    ready_at: isReady ? now : undefined,
+    prep_duration_seconds: isReady ? 0 : undefined,
+    appointmentDetails,
+    preloadedAdmin: admin,
+  });
+
+  orderTelemetry.recordRequest(order._id, admin.restaurantId, order.status);
+  logAction(admin.restaurantId, admin._id, 'COUNTER_ORDER_CREATED', null, {
+    orderId: order._id,
+    total: order.total,
+    status: order.status,
+  }).catch((err) => {
+    console.error('[AUDIT_LOG_ERROR] Non-blocking audit log failed:', err);
+  });
 
   return order;
 }

@@ -190,4 +190,35 @@ describe('order service - createOrder financial & discount verification', () => 
 
     expect(customerRepo.resetPendingDiscount).not.toHaveBeenCalled();
   });
+
+  it('returns existing order idempotently when clientOrderId triggers duplicate _id', async () => {
+    const clientOrderId = '507f1f77bcf86cd799439011';
+    const dupErr: any = new Error('E11000 duplicate key error collection: orders index: _id_ dup key');
+    dupErr.code = 11000;
+    dupErr.keyPattern = { _id: 1 };
+
+    vi.mocked(orderRepo.create).mockRejectedValueOnce(dupErr);
+    vi.mocked(orderRepo.findById).mockResolvedValueOnce({
+      _id: clientOrderId,
+      restaurantId,
+      customerName: 'Alice',
+      customerPhone: '9876543210',
+      subtotal: 200,
+      total: 200,
+      status: 'received',
+      items: [],
+    } as any);
+
+    const result = await createOrder({
+      clientOrderId,
+      restaurantId,
+      customerName: 'Alice',
+      customerPhone: '9876543210',
+      items: [{ menuItemId: 'item-1', quantity: 1 }],
+    });
+
+    expect(orderRepo.findById).toHaveBeenCalledWith(restaurantId, clientOrderId);
+    expect(result._id).toBe(clientOrderId);
+    expect(customerRepo.incrementCustomerStats).not.toHaveBeenCalled();
+  });
 });

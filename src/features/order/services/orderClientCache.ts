@@ -89,6 +89,22 @@ export function prependOrderToCache(order: Order) {
   }
 }
 
+/**
+ * Removes an optimistically prepended order from cached lists if persistence fails.
+ */
+export function removeOrderFromCache(orderId: string) {
+  for (const [key, val] of ordersCache.entries()) {
+    if (val.orders.some((o) => o._id === orderId)) {
+      ordersCache.set(key, {
+        ...val,
+        orders: val.orders.filter((o) => o._id !== orderId),
+        totalCount: Math.max(0, val.totalCount - 1),
+        timestamp: Date.now(),
+      });
+    }
+  }
+}
+
 // POS Menu & Store Details Client Cache
 export interface CachedPosMenu {
   items: any[];

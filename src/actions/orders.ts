@@ -6,7 +6,7 @@ import { revalidatePath } from 'next/cache';
 import * as orderService from '@/features/order';
 import * as analyticsService from '@/features/analytics';
 import * as eventService from '@/features/analytics';
-import { validateSession, can, getAdminByRestaurantId, hasPermission } from '@/features/auth';
+import { validateSession, getAdminByRestaurantId, hasPermission } from '@/features/auth';
 import { logAction } from '@/features/audit';
 import * as customerRepo from '@/features/customer/repository';
 import { checkAndIncrementRateLimit } from '@/lib/rateLimiter';
@@ -30,17 +30,18 @@ async function checkAdminAuth() {
     throw new Error('Unauthorized: Invalid token');
   }
 
-  const isValid = await validateSession(decoded.restaurantId, token);
+  const [isValid, admin] = await Promise.all([
+    validateSession(decoded.restaurantId, token),
+    getAdminByRestaurantId(decoded.restaurantId),
+  ]);
   if (!isValid) {
     throw new Error('Unauthorized: Session has expired or been revoked');
   }
-
-  const admin = await getAdminByRestaurantId(decoded.restaurantId);
   if (!admin) {
     throw new Error('Unauthorized: Admin account not found');
   }
 
-  return { ...decoded, token, userId: admin._id, role: admin.role || decoded.role };
+  return { ...decoded, token, userId: admin._id, role: admin.role || decoded.role, admin };
 }
 
 /**
@@ -528,80 +529,15 @@ export async function getBookedSlotsAction(
  * Server action for ADMINS to create manual walk-in / counter orders.
  * Strictly protected by checkAdminAuth() and can('manage_orders').
  */
-export async function createCounterOrderAction(data: {
-  customerPhone: string;
-  customerName?: string;
-  orderType?: 'dine_in' | 'takeaway' | 'delivery';
-  paymentMode?: 'cash' | 'online' | 'credit';
-  tableId?: string;
-  items: Array<{
-    menuItemId: string;
-    quantity: number;
-  }>;
-  notes?: string;
-  markReadyDirectly?: boolean;
-  appointmentDetails?: {
-    bookingDate?: string;
-    bookingTime?: string;
-    specialistId?: string;
-    specialistName?: string;
-    userNotes?: string;
-  };
-  initialStatus?: 'received' | 'accepted' | 'confirmed' | 'in_progress' | 'preparing' | 'ready';
-}) {
+export async function createCounterOrderAction(data: orderService.CounterOrderInput) {
   try {
-    const admin = await checkAdminAuth();
-    const isAllowed = hasPermission(admin.role, 'manage_orders');
+    const auth = await checkAdminAuth();
+    const isAllowed = hasPermission(auth.role, 'manage_orders');
     if (!isAllowed) {
       throw new Error('Forbidden: Insufficient permissions to create counter orders');
     }
 
-    const { normalizePhoneNumber, isValidPhoneNumber } = await import('@/lib/whatsappService');
-    const rawPhone = data.customerPhone.trim();
-    if (!isValidPhoneNumber(rawPhone)) {
-      throw new Error('Invalid phone number format. Please provide a valid 10-15 digit phone number.');
-    }
-    const cleanPhone = normalizePhoneNumber(rawPhone);
-    const now = new Date();
-    const isReady = !!data.markReadyDirectly;
-    const resolvedStatus: any = isReady ? 'ready' : (data.initialStatus || 'received');
-
-    const appointmentDetails =
-      data.appointmentDetails?.bookingDate && data.appointmentDetails?.bookingTime
-        ? {
-            bookingDate: data.appointmentDetails.bookingDate,
-            bookingTime: data.appointmentDetails.bookingTime,
-            specialistId: data.appointmentDetails.specialistId || '',
-            specialistName: data.appointmentDetails.specialistName || '',
-            userNotes: data.appointmentDetails.userNotes || '',
-          }
-        : undefined;
-
-    const orderPayload = {
-      restaurantId: admin.restaurantId,
-      customerName: data.customerName?.trim() || 'Walk-in Customer',
-      customerPhone: cleanPhone,
-      orderType: data.orderType || 'takeaway',
-      paymentMode: data.paymentMode || 'cash',
-      tableId: data.tableId || undefined,
-      items: data.items,
-      notes: data.notes || '',
-      source: 'admin_counter' as const,
-      status: resolvedStatus,
-      placed_at: now,
-      ready_at: isReady ? now : undefined,
-      prep_duration_seconds: isReady ? 0 : undefined,
-      appointmentDetails,
-    };
-
-    const order = await orderService.createOrder(orderPayload);
-
-    // Telemetry & audit logging (dispatched in background without blocking POS response)
-    orderTelemetry.recordRequest(order._id, admin.restaurantId, order.status);
-    logAction(admin.restaurantId, admin.userId, 'COUNTER_ORDER_CREATED', null, { orderId: order._id, total: order.total, status: order.status }).catch((err) => {
-      console.error('[AUDIT_LOG_ERROR] Non-blocking audit log failed:', err);
-    });
-
+    const order = await orderService.createCounterOrder(auth.admin, data);
     return { success: true, order: JSON.parse(JSON.stringify(order)) };
   } catch (error) {
     console.error('Error creating counter order action:', error);

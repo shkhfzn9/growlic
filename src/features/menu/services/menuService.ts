@@ -145,11 +145,11 @@ export async function toggleMenuItemFavorite(id: string, restaurantId: string, i
   if (!id) {
     throw new ValidationError('Item ID is required');
   }
-  const item = await menuRepo.findById(restaurantId, id);
-  if (!item || item.restaurantId !== restaurantId) {
+  const updated = await menuRepo.update(restaurantId, id, { isFavorite: Boolean(isFavorite) });
+  if (!updated) {
     throw new NotFoundError('Unauthorized or item not found');
   }
-  return menuRepo.update(restaurantId, id, { isFavorite: Boolean(isFavorite) });
+  return updated;
 }
 
 /**

@@ -4,14 +4,14 @@ import { cookies } from 'next/headers';
 import { verifyToken } from '@/lib/auth';
 import { revalidatePath, unstable_cache, revalidateTag } from 'next/cache';
 import * as menuService from '@/features/menu';
-import { validateSession, can, getAdminByRestaurantId } from '@/features/auth';
+import { validateSession, can, hasPermission, getAdminByRestaurantId } from '@/features/auth';
 import { logAction } from '@/features/audit';
 
 /**
  * Validates the admin's authentication cookie ('admin_token') and decodes its payload.
  * Throws an Error if the token is missing or invalid.
  * 
- * @returns The decoded admin session JWT token object, raw token, and userId.
+ * @returns The decoded admin session JWT token object, raw token, userId, and role.
  */
 async function checkAdminAuth() {
   const cookieStore = await cookies();
@@ -25,17 +25,18 @@ async function checkAdminAuth() {
     throw new Error('Unauthorized: Invalid token');
   }
 
-  const isValid = await validateSession(decoded.restaurantId, token);
+  const [isValid, admin] = await Promise.all([
+    validateSession(decoded.restaurantId, token),
+    getAdminByRestaurantId(decoded.restaurantId),
+  ]);
   if (!isValid) {
     throw new Error('Unauthorized: Session has expired or been revoked');
   }
-
-  const admin = await getAdminByRestaurantId(decoded.restaurantId);
   if (!admin) {
     throw new Error('Unauthorized: Admin account not found');
   }
 
-  return { ...decoded, token, userId: admin._id };
+  return { ...decoded, token, userId: admin._id, role: admin.role || decoded.role };
 }
 
 /**
@@ -226,16 +227,11 @@ export async function toggleMenuItemAvailability(id: string, available: boolean)
 export async function toggleMenuItemFavorite(id: string, isFavorite: boolean) {
   try {
     const admin = await checkAdminAuth();
-    const [canManageOrders, canEditMenu] = await Promise.all([
-      can('manage_orders', admin.token, admin.restaurantId),
-      can('edit_menu', admin.token, admin.restaurantId),
-    ]);
-    if (!canManageOrders && !canEditMenu) {
+    if (!hasPermission(admin.role, 'manage_orders') && !hasPermission(admin.role, 'edit_menu')) {
       throw new Error('Forbidden: Insufficient permissions to update POS favorites');
     }
 
     const item = await menuService.toggleMenuItemFavorite(id, admin.restaurantId, isFavorite);
-    revalidatePath('/admin/orders/new');
     return JSON.parse(JSON.stringify(item));
   } catch (error) {
     console.error('Error toggling menu item favorite action:', error);

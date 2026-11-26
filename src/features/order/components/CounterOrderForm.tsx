@@ -7,8 +7,7 @@ import { useSelector } from 'react-redux';
 import { RootState } from '@/redux/store';
 import { getMenuItems, toggleMenuItemFavorite } from '@/actions/menu';
 import { getRestaurantDetails } from '@/actions/auth';
-import { createCounterOrderAction } from '@/actions/orders';
-import { isValidPhoneNumber, generateWhatsAppOrderLink } from '@/lib/whatsappService';
+import { isValidPhoneNumber, normalizePhoneNumber, generateWhatsAppOrderLink } from '@/lib/whatsappService';
 import {
   ArrowLeft,
   ArrowRight,
@@ -30,7 +29,13 @@ import {
 } from 'lucide-react';
 
 import { getVocabulary } from '@/config/businessVocabulary';
-import { getCachedPosMenu, setCachedPosMenu, prependOrderToCache } from '../services/orderClientCache';
+import {
+  getCachedPosMenu,
+  setCachedPosMenu,
+  prependOrderToCache,
+  updateOrderInCache,
+  removeOrderFromCache,
+} from '../services/orderClientCache';
 import { filterAndPinPosMenuItems, getFavoritePosMenuItems } from '../services/posMenuFavorites';
 import { normalizeCustomerPhone } from '@/lib/phoneUtils';
 import { getPreloadCustomersAction, lookupCustomerByPhoneAction } from '@/actions/customers';
@@ -103,11 +108,30 @@ export default function CounterOrderForm() {
 
   // UI state: instant 0ms mount if cache is present
   const [loading, setLoading] = useState(!cachedPos);
-  const [submitting, setSubmitting] = useState(false);
   const [refreshingMenu, setRefreshingMenu] = useState(false);
   const [error, setError] = useState('');
   const [successOrder, setSuccessOrder] = useState<any | null>(null);
+  const [pendingOrderIds, setPendingOrderIds] = useState<string[]>([]);
+  const [failedOrders, setFailedOrders] = useState<
+    Array<{
+      clientOrderId: string;
+      payload: any;
+      optimisticOrder: any;
+      error: string;
+    }>
+  >([]);
   const pendingFavoriteIdsRef = React.useRef<Set<string>>(new Set());
+
+  // Warn only if user tries to close tab while a background save is still in flight
+  useEffect(() => {
+    if (pendingOrderIds.length === 0) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [pendingOrderIds.length]);
 
   const handleToggleFavorite = async (item: MenuItem) => {
     if (pendingFavoriteIdsRef.current.has(item._id)) return;
@@ -371,10 +395,100 @@ export default function CounterOrderForm() {
     setCart([]);
   };
 
-  // Submit Handler
-  const handleSubmitOrder = async (e?: React.FormEvent) => {
+  const generateClientObjectId = () => {
+    const bytes = new Uint8Array(12);
+    if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+      crypto.getRandomValues(bytes);
+    } else {
+      for (let i = 0; i < 12; i++) bytes[i] = Math.floor(Math.random() * 256);
+    }
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  };
+
+  const broadcastNewOrder = (orderId: string) => {
+    if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
+      try {
+        const bc = new BroadcastChannel('growlic_order_channel');
+        bc.postMessage({ type: 'NEW_ORDER_PLACED', orderId });
+        bc.close();
+      } catch (e) {
+        console.error('Error broadcasting counter order:', e);
+      }
+    }
+  };
+
+  const persistOrderInBackground = async (
+    clientOrderId: string,
+    payload: any,
+    optimisticOrder: any
+  ) => {
+    setPendingOrderIds((prev) => (prev.includes(clientOrderId) ? prev : [...prev, clientOrderId]));
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 15000);
+
+    try {
+      const httpRes = await fetch('/api/admin/orders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        keepalive: true,
+        signal: controller.signal,
+      });
+      const res = await httpRes.json();
+      if (!httpRes.ok || !res.success || !res.order) {
+        throw new Error(res.error || 'Failed to save order');
+      }
+
+      updateOrderInCache(res.order);
+      setSuccessOrder((prev: any) =>
+        prev && prev._id === clientOrderId ? { ...res.order, _syncStatus: 'saved' } : prev
+      );
+      setFailedOrders((prev) => prev.filter((f) => f.clientOrderId !== clientOrderId));
+      broadcastNewOrder(res.order._id);
+    } catch (err) {
+      console.error('Background counter order save failed:', err);
+      removeOrderFromCache(clientOrderId);
+      const isTimeout = err instanceof Error && err.name === 'AbortError';
+      const errMsg = isTimeout
+        ? 'Request timed out. Check connection and retry.'
+        : err instanceof Error
+        ? err.message
+        : 'Failed to save order';
+
+      setSuccessOrder((prev: any) =>
+        prev && prev._id === clientOrderId ? null : prev
+      );
+      setFailedOrders((prev) => [
+        ...prev.filter((f) => f.clientOrderId !== clientOrderId),
+        { clientOrderId, payload, optimisticOrder, error: errMsg },
+      ]);
+    } finally {
+      clearTimeout(timeoutId);
+      setPendingOrderIds((prev) => prev.filter((id) => id !== clientOrderId));
+    }
+  };
+
+  const handleRetryFailedOrder = (failedEntry: {
+    clientOrderId: string;
+    payload: any;
+    optimisticOrder: any;
+  }) => {
+    setFailedOrders((prev) =>
+      prev.filter((f) => f.clientOrderId !== failedEntry.clientOrderId)
+    );
+    prependOrderToCache(failedEntry.optimisticOrder);
+    setSuccessOrder({ ...failedEntry.optimisticOrder, _syncStatus: 'saving' });
+    void persistOrderInBackground(
+      failedEntry.clientOrderId,
+      failedEntry.payload,
+      failedEntry.optimisticOrder
+    );
+  };
+
+  // Submit Handler — 0ms instant optimistic POS entry with background DB persistence
+  const handleSubmitOrder = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    if (submitting) return;
 
     // Validate Phone Number
     const rawPhone = normalizeCustomerPhone(customerPhone);
@@ -396,66 +510,77 @@ export default function CounterOrderForm() {
       return;
     }
 
-    setSubmitting(true);
     setError('');
 
-    try {
-      const payload = {
-        customerPhone: rawPhone,
-        customerName: customerName.trim() || 'Walk-in Customer',
-        orderType,
-        paymentMode,
-        tableId: orderType === 'dine_in' ? (tableId.trim() || undefined) : undefined,
-        items: cart.map((i) => ({
-          menuItemId: i.menuItemId,
-          quantity: i.quantity,
-        })),
-        notes: notes.trim() || undefined,
-      };
+    const clientOrderId = generateClientObjectId();
+    const finalName = customerName.trim() || 'Walk-in Customer';
+    const cleanPhone = normalizePhoneNumber(rawPhone);
+    const nowIso = new Date().toISOString();
 
-      const res = await createCounterOrderAction(payload);
-      if (res.success && res.order) {
-        setSuccessOrder(res.order);
-        prependOrderToCache(res.order);
+    const payload = {
+      clientOrderId,
+      customerPhone: rawPhone,
+      customerName: finalName,
+      orderType,
+      paymentMode,
+      tableId: orderType === 'dine_in' ? (tableId.trim() || undefined) : undefined,
+      items: cart.map((i) => ({
+        menuItemId: i.menuItemId,
+        quantity: i.quantity,
+      })),
+      notes: notes.trim() || undefined,
+    };
 
-        // Instant <10ms real-time sync with Kitchen and Audio Notification systems across tabs
-        if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
-          try {
-            const bc = new BroadcastChannel('growlic_order_channel');
-            bc.postMessage({ type: 'NEW_ORDER_PLACED', orderId: res.order._id });
-            bc.close();
-          } catch (e) {
-            console.error('Error broadcasting counter order:', e);
-          }
-        }
+    const optimisticOrder: any = {
+      _id: clientOrderId,
+      restaurantId: auth.restaurantId || '',
+      customerName: finalName,
+      customerPhone: cleanPhone,
+      tableId: payload.tableId || '',
+      orderType,
+      paymentMode,
+      items: cart.map((i) => ({
+        menuItemId: i.menuItemId,
+        name: i.name,
+        price: i.price,
+        quantity: i.quantity,
+        image: i.image || '',
+      })),
+      subtotal,
+      total,
+      discount: 0,
+      status: 'received',
+      notes: payload.notes || '',
+      source: 'admin_counter',
+      placed_at: nowIso,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
 
-        // Update in-memory customer cache so customer is immediately available next time
-        if (auth.restaurantId && rawPhone) {
-          const finalName = customerName.trim() || 'Walk-in Customer';
-          setCachedCustomer(auth.restaurantId, rawPhone, finalName);
-        }
+    // 1. Instant 0ms UI confirmation & cache update
+    setSuccessOrder({ ...optimisticOrder, _syncStatus: 'saving' });
+    prependOrderToCache(optimisticOrder);
 
-        // Reset form inputs for next order
-        setCart([]);
-        setCustomerPhone('');
-        setCustomerName('');
-        currentPhoneRef.current = '';
-        activeLookupPhoneRef.current = '';
-        isNameAutofilledRef.current = false;
-        isNameManuallyEditedRef.current = false;
-        setIsAutofilled(false);
-        setLookupLoading(false);
-        setNotes('');
-        setTableId('');
-        setActiveMobileTab('menu');
-      }
-    } catch (err) {
-      console.error('Failed to create counter order:', err);
-      const msg = err instanceof Error ? err.message : 'Failed to place order';
-      setError(msg);
-    } finally {
-      setSubmitting(false);
+    if (auth.restaurantId && rawPhone) {
+      setCachedCustomer(auth.restaurantId, rawPhone, finalName);
     }
+
+    // 2. Immediately reset form so cashier can take the next order with 0ms wait
+    setCart([]);
+    setCustomerPhone('');
+    setCustomerName('');
+    currentPhoneRef.current = '';
+    activeLookupPhoneRef.current = '';
+    isNameAutofilledRef.current = false;
+    isNameManuallyEditedRef.current = false;
+    setIsAutofilled(false);
+    setLookupLoading(false);
+    setNotes('');
+    setTableId('');
+    setActiveMobileTab('menu');
+
+    // 3. Persist to MongoDB in background (idempotent via clientOrderId)
+    void persistOrderInBackground(clientOrderId, payload, optimisticOrder);
   };
 
   if (loading) {
@@ -535,8 +660,18 @@ export default function CounterOrderForm() {
           <div className="flex items-start gap-3">
             <CheckCircle2 className="w-6 h-6 text-emerald-600 shrink-0 mt-0.5" />
             <div>
-              <h4 className="font-extrabold text-sm text-emerald-950">
-                Order #{successOrder._id.slice(-6).toUpperCase()} Placed Successfully!
+              <h4 className="font-extrabold text-sm text-emerald-950 flex items-center gap-2 flex-wrap">
+                <span>Order #{successOrder._id.slice(-6).toUpperCase()} Placed Successfully!</span>
+                {successOrder._syncStatus === 'saving' ? (
+                  <span className="text-[10px] font-bold bg-emerald-200/70 text-emerald-900 px-2 py-0.5 rounded-full inline-flex items-center gap-1">
+                    <RefreshCw className="w-2.5 h-2.5 animate-spin" />
+                    Saving...
+                  </span>
+                ) : (
+                  <span className="text-[10px] font-bold bg-emerald-600 text-white px-2 py-0.5 rounded-full">
+                    Saved
+                  </span>
+                )}
               </h4>
               <p className="text-xs text-emerald-800 font-medium mt-0.5">
                 Total: ₹{successOrder.total} • Status: Received • Payment: {successOrder.paymentMode === 'credit' ? '⏳ Credit / Udhar' : successOrder.paymentMode === 'online' ? '💳 Online' : '💵 Cash'} • Customer: {successOrder.customerName} ({successOrder.customerPhone})
@@ -574,6 +709,44 @@ export default function CounterOrderForm() {
           </div>
         </div>
       )}
+
+      {/* Failed Background Save Recovery Alerts */}
+      {failedOrders.map((failed) => (
+        <div
+          key={failed.clientOrderId}
+          className="bg-red-50 border-2 border-red-300 text-red-900 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertCircle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
+            <div className="text-xs">
+              <p className="font-extrabold">
+                Failed to save Order #{failed.clientOrderId.slice(-6).toUpperCase()} (₹{failed.optimisticOrder.total})
+              </p>
+              <p className="text-red-700 font-medium mt-0.5">{failed.error}</p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => handleRetryFailedOrder(failed)}
+              className="px-3.5 py-2 bg-red-600 hover:bg-red-700 text-white font-bold text-xs rounded-xl transition-colors cursor-pointer"
+            >
+              Retry Save
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                setFailedOrders((prev) =>
+                  prev.filter((f) => f.clientOrderId !== failed.clientOrderId)
+                )
+              }
+              className="px-3 py-2 text-xs font-bold text-red-700 hover:bg-red-100 rounded-xl transition-colors cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      ))}
 
       {/* Error Alert */}
       {error && (
@@ -1013,20 +1186,11 @@ export default function CounterOrderForm() {
             <div className="mt-2">
               <button
                 type="submit"
-                disabled={submitting || cart.length === 0}
+                disabled={cart.length === 0}
                 className="w-full py-3.5 bg-[#C0181A] hover:bg-[#A01416] disabled:opacity-50 text-white font-black text-xs uppercase tracking-wider rounded-xl transition-all shadow-md active:scale-98 flex items-center justify-center gap-2 cursor-pointer"
               >
-                {submitting ? (
-                  <>
-                    <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                    <span>Placing Order...</span>
-                  </>
-                ) : (
-                  <>
-                    <Sparkles className="w-4 h-4 text-amber-300" />
-                    <span>Place Order</span>
-                  </>
-                )}
+                <Sparkles className="w-4 h-4 text-amber-300" />
+                <span>Place Order</span>
               </button>
             </div>
           </div>

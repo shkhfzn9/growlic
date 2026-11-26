@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyToken } from '@/lib/auth';
-import { can } from '@/features/auth';
+import { can, getAdminByRestaurantId, hasPermission, validateSession } from '@/features/auth';
 import * as orderService from '@/features/order';
 import { handleRouteError, AuthenticationError } from '@/shared/errors';
 
@@ -72,6 +72,39 @@ export async function GET(req: NextRequest) {
       orders: result.orders,
       totalCount: result.totalCount,
     });
+  } catch (error) {
+    return handleRouteError(error);
+  }
+}
+
+/**
+ * POST /api/admin/orders
+ * Fast-path counter order creation bypassing Next.js Server Action transition queue.
+ */
+export async function POST(req: NextRequest) {
+  try {
+    const auth = getAuthDetails(req);
+    if (!auth) {
+      throw new AuthenticationError('Unauthorized access');
+    }
+
+    const [isValid, admin, body] = await Promise.all([
+      validateSession(auth.restaurantId, auth.token),
+      getAdminByRestaurantId(auth.restaurantId),
+      req.json(),
+    ]);
+
+    if (!isValid || !admin) {
+      throw new AuthenticationError('Unauthorized: Session expired or account not found');
+    }
+
+    const role = admin.role || auth.role;
+    if (!hasPermission(role, 'manage_orders')) {
+      return NextResponse.json({ error: 'Forbidden: Insufficient permissions to create counter orders' }, { status: 403 });
+    }
+
+    const order = await orderService.createCounterOrder(admin, body);
+    return NextResponse.json({ success: true, order });
   } catch (error) {
     return handleRouteError(error);
   }

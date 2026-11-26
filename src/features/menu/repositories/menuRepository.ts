@@ -84,7 +84,9 @@ export async function findByIds(restaurantId: string, ids: string[]): Promise<IM
   const validIds = Array.from(new Set(ids.filter((id) => typeof id === 'string' && /^[0-9a-fA-F]{24}$/.test(id))));
   if (validIds.length === 0) return [];
   try {
-    const docs = await Menu.find({ _id: { $in: validIds }, restaurantId: cleanRestId }).lean();
+    const docs = await Menu.find({ _id: { $in: validIds }, restaurantId: cleanRestId })
+      .select('_id restaurantId name price image available active')
+      .lean();
     return docs.map(normalizeMenuItem);
   } catch (err) {
     return [];
@@ -170,15 +172,17 @@ export async function bulkCreate(
  */
 export async function update(restaurantId: string, id: string, data: Partial<IMenuItem>): Promise<IMenuItem | null> {
   await dbConnect();
+  if (!id || !/^[0-9a-fA-F]{24}$/.test(id)) return null;
+  const cleanRestId = sanitizeTenantId(restaurantId);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const updatePayload: any = { ...data };
   if (data.price !== undefined) {
     updatePayload.price = Number(data.price);
   }
   const doc = await Menu.findOneAndUpdate(
-    { _id: id, restaurantId },
+    { _id: id, restaurantId: cleanRestId },
     updatePayload,
-    { new: true }
+    { returnDocument: 'after' }
   );
   return doc ? normalizeMenuItem(doc) : null;
 }
