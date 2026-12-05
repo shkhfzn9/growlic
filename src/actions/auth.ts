@@ -117,5 +117,5 @@ export async function getPublicRestaurantSettings(restaurantId: string) {
     console.error('Error fetching public restaurant settings:', error);
     return null;
   }
-}
+};
 
