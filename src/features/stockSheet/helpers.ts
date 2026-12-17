@@ -1,0 +1,393 @@
+import { IStockSheetRow, ItemStockHealthSummary } from './types';
+
+export function roundQty(val: number): number {
+  return Math.round((val + Number.EPSILON) * 1000) / 1000;
+}
+
+export function getDaysInMonth(monthKey: string): number {
+  const [yearStr, monthStr] = monthKey.split('-');
+  const year = Number(yearStr);
+  const month = Number(monthStr);
+  if (!year || !month || month < 1 || month > 12) return 31;
+  return new Date(year, month, 0).getDate();
+}
+
+export function getPreviousMonthKey(monthKey: string): string {
+  const [yearStr, monthStr] = monthKey.split('-');
+  let year = Number(yearStr);
+  let month = Number(monthStr) - 1;
+  if (month < 1) {
+    month = 12;
+    year -= 1;
+  }
+  return `${year}-${String(month).padStart(2, '0')}`;
+}
+
+export function getNextMonthKey(monthKey: string): string {
+  const [yearStr, monthStr] = monthKey.split('-');
+  let year = Number(yearStr);
+  let month = Number(monthStr) + 1;
+  if (month > 12) {
+    month = 1;
+    year += 1;
+  }
+  return `${year}-${String(month).padStart(2, '0')}`;
+}
+
+export function getCurrentIstDateStr(): string {
+  const now = new Date();
+  const ist = new Date(now.getTime() + 5.5 * 3600 * 1000);
+  return ist.toISOString().split('T')[0];
+}
+
+export function getCurrentIstMonthKey(): string {
+  return getCurrentIstDateStr().slice(0, 7);
+}
+
+/**
+ * Formats YYYY-MM-DD as d/m/yy (e.g. 2026-12-06 -> 6/12/26).
+ */
+export function formatReceiptDate(isoDate: string): string {
+  if (!isoDate || !/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) return isoDate || '';
+  const [yearStr, monthStr, dayStr] = isoDate.split('-');
+  const day = Number(dayStr);
+  const month = Number(monthStr);
+  const shortYear = yearStr.slice(-2);
+  return `${day}/${month}/${shortYear}`;
+}
+
+/**
+ * Formats YYYY-MM-DD as dd/mm/yyyy (e.g. 2026-12-18 -> 18/12/2026) for date/month/year inputs.
+ */
+export function formatDateInputDDMMYYYY(isoDate: string): string {
+  if (!isoDate || !/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) return isoDate || '';
+  const [yearStr, monthStr, dayStr] = isoDate.split('-');
+  return `${dayStr}/${monthStr}/${yearStr}`;
+}
+
+/**
+ * Parses a date/month/year string (dd/mm/yyyy, d/m/yyyy, or d/m/yy; / or -) into YYYY-MM-DD.
+ * Returns null if the string is not a valid calendar date.
+ */
+export function parseDateMonthYearToIso(raw: string): string | null {
+  const cleaned = (raw || '').trim();
+  const match = /^(\d{1,2})[/\-](\d{1,2})[/\-](\d{2}|\d{4})$/.exec(cleaned);
+  if (!match) return null;
+
+  const day = Number(match[1]);
+  const month = Number(match[2]);
+  const year = match[3].length === 2 ? 2000 + Number(match[3]) : Number(match[3]);
+
+  if (month < 1 || month > 12 || day < 1 || day > 31 || year < 2000 || year > 2099) {
+    return null;
+  }
+
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  if (
+    dt.getUTCFullYear() !== year ||
+    dt.getUTCMonth() !== month - 1 ||
+    dt.getUTCDate() !== day
+  ) {
+    return null;
+  }
+
+  return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+export function formatMonthLabel(monthKey: string): string {
+  const [yearStr, monthStr] = monthKey.split('-');
+  const year = Number(yearStr);
+  const month = Number(monthStr);
+  if (!year || !month) return monthKey;
+  return new Date(year, month - 1, 1).toLocaleDateString('en-US', {
+    month: 'long',
+    year: 'numeric',
+  });
+}
+
+/**
+ * Formats quantity + unit cleanly, e.g. 10 + "packet" -> "10 packet".
+ */
+export function formatQuantityWithUnit(quantity: number, unit: string): string {
+  const cleanQty = roundQty(quantity);
+  const cleanUnit = (unit || '').trim();
+  return cleanUnit ? `${cleanQty} ${cleanUnit}` : String(cleanQty);
+}
+
+/**
+ * Computes total used and remaining balance for a single delivery row.
+ */
+export function calculateRowUsageAndBalance(row: Pick<IStockSheetRow, 'openingQuantity' | 'dailyUsage'>): {
+  totalUsed: number;
+  balance: number;
+} {
+  let sum = 0;
+  const usage = row.dailyUsage || {};
+  for (const val of Object.values(usage)) {
+    if (typeof val === 'number' && !Number.isNaN(val) && val > 0) {
+      sum += val;
+    }
+  }
+  const totalUsed = roundQty(sum);
+  const balance = roundQty(Math.max(0, row.openingQuantity - totalUsed));
+  return { totalUsed, balance };
+}
+
+/**
+ * Returns whether a specific day (1..31) in `monthKey` is before the row's receipt date
+ * or in the future relative to `todayDateStr` (YYYY-MM-DD).
+ */
+export function getDayCellStatus(
+  monthKey: string,
+  day: number,
+  receivedDate: string,
+  todayDateStr: string = getCurrentIstDateStr()
+): 'before_receipt' | 'future' | 'editable' {
+  const cellDateStr = `${monthKey}-${String(day).padStart(2, '0')}`;
+  if (receivedDate && cellDateStr < receivedDate) {
+    return 'before_receipt';
+  }
+  if (todayDateStr && cellDateStr > todayDateStr) {
+    return 'future';
+  }
+  return 'editable';
+}
+
+/**
+ * Formats a day cell's display text according to the notebook register rules:
+ * - Blank ("") for days before receipt or future days, or unset days.
+ * - "-" when 0 is recorded (nothing used that day).
+ * - Numeric string when > 0 is recorded.
+ */
+export function getDayCellDisplay(
+  row: Pick<IStockSheetRow, 'monthKey' | 'receivedDate' | 'dailyUsage'>,
+  day: number
+): string {
+  const val = row.dailyUsage?.[String(day)];
+  if (val === undefined || val === null) {
+    return '';
+  }
+  if (val === 0) {
+    return '-';
+  }
+  return String(roundQty(val));
+}
+
+/**
+ * Builds carry-over rows for `targetMonthKey` from `previousRows`, preserving original receivedDate
+ * and setting openingQuantity = remaining balance for rows with balance > 0.
+ */
+export function buildCarryOverPayloads(
+  previousRows: IStockSheetRow[],
+  targetMonthKey: string,
+  existingCarriedIds: Set<string> = new Set()
+): Array<{
+  restaurantId: string;
+  monthKey: string;
+  itemName: string;
+  openingQuantity: number;
+  unit: string;
+  receivedDate: string;
+  deliveries: Array<{ quantity: number; receivedDate: string }>;
+  dailyUsage: Record<string, number>;
+  lowStockThreshold: number | null;
+  carriedFromRowId: string;
+  sortOrder: number;
+}> {
+  const payloads: Array<{
+    restaurantId: string;
+    monthKey: string;
+    itemName: string;
+    openingQuantity: number;
+    unit: string;
+    receivedDate: string;
+    deliveries: Array<{ quantity: number; receivedDate: string }>;
+    dailyUsage: Record<string, number>;
+    lowStockThreshold: number | null;
+    carriedFromRowId: string;
+    sortOrder: number;
+  }> = [];
+
+  previousRows.forEach((prev, idx) => {
+    if (existingCarriedIds.has(prev._id)) return;
+    const { balance } = calculateRowUsageAndBalance(prev);
+    if (balance <= 0) return;
+
+    payloads.push({
+      restaurantId: prev.restaurantId,
+      monthKey: targetMonthKey,
+      itemName: prev.itemName,
+      openingQuantity: balance,
+      unit: prev.unit,
+      receivedDate: prev.receivedDate, // Preserve receipt date
+      deliveries: [{ quantity: balance, receivedDate: prev.receivedDate }],
+      dailyUsage: {},
+      lowStockThreshold: prev.lowStockThreshold ?? null,
+      carriedFromRowId: prev._id,
+      sortOrder: prev.sortOrder ?? idx,
+    });
+  });
+
+  return payloads;
+}
+
+function addDaysToIsoDate(isoDate: string, days: number): string {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + days));
+  return dt.toISOString().split('T')[0];
+}
+
+function diffDaysInclusive(startIso: string, endIso: string): number {
+  const [y1, m1, d1] = startIso.split('-').map(Number);
+  const [y2, m2, d2] = endIso.split('-').map(Number);
+  const t1 = Date.UTC(y1, m1 - 1, d1);
+  const t2 = Date.UTC(y2, m2 - 1, d2);
+  if (t2 < t1) return 0;
+  return Math.floor((t2 - t1) / 86400000) + 1;
+}
+
+/**
+ * Aggregates all delivery rows by item name + unit to show combined stock,
+ * batch history (with receipt dates), average daily usage, days left, and refill alerts.
+ */
+export function computeItemHealthSummaries(
+  rows: IStockSheetRow[],
+  monthKey: string,
+  todayDateStr: string = getCurrentIstDateStr()
+): ItemStockHealthSummary[] {
+  const daysInMonth = getDaysInMonth(monthKey);
+  const monthStart = `${monthKey}-01`;
+  const monthEnd = `${monthKey}-${String(daysInMonth).padStart(2, '0')}`;
+  const effectiveEnd = todayDateStr < monthEnd ? todayDateStr : monthEnd;
+
+  const grouped = new Map<
+    string,
+    {
+      itemName: string;
+      unit: string;
+      lowStockThreshold: number | null;
+      rows: IStockSheetRow[];
+    }
+  >();
+
+  for (const row of rows) {
+    const key = `${row.itemName.trim().toLowerCase()}__${(row.unit || '').trim().toLowerCase()}`;
+    const existing = grouped.get(key);
+    if (!existing) {
+      grouped.set(key, {
+        itemName: row.itemName.trim(),
+        unit: (row.unit || '').trim(),
+        lowStockThreshold:
+          row.lowStockThreshold !== undefined && row.lowStockThreshold !== null
+            ? Number(row.lowStockThreshold)
+            : null,
+        rows: [row],
+      });
+    } else {
+      existing.rows.push(row);
+      if (row.lowStockThreshold !== undefined && row.lowStockThreshold !== null) {
+        existing.lowStockThreshold = Number(row.lowStockThreshold);
+      }
+    }
+  }
+
+  const summaries: ItemStockHealthSummary[] = [];
+
+  for (const [key, group] of grouped.entries()) {
+    let totalReceived = 0;
+    let totalUsed = 0;
+    let earliestActiveStart = '';
+    const deliveryLog: Array<{
+      key: string;
+      receivedDate: string;
+      formattedDate: string;
+      quantity: number;
+    }> = [];
+
+    const batches = group.rows.map((row) => {
+      const { totalUsed: rowUsed, balance: rowBalance } = calculateRowUsageAndBalance(row);
+      totalReceived += row.openingQuantity;
+      totalUsed += rowUsed;
+
+      const rowDeliveries =
+        row.deliveries && row.deliveries.length > 0
+          ? row.deliveries
+          : [{ quantity: row.openingQuantity, receivedDate: row.receivedDate }];
+
+      rowDeliveries.forEach((d, dIdx) => {
+        const clampedStart = d.receivedDate < monthStart ? monthStart : d.receivedDate;
+        if (!earliestActiveStart || clampedStart < earliestActiveStart) {
+          earliestActiveStart = clampedStart;
+        }
+        deliveryLog.push({
+          key: `${row._id}-${dIdx}`,
+          receivedDate: d.receivedDate,
+          formattedDate: formatReceiptDate(d.receivedDate),
+          quantity: roundQty(d.quantity),
+        });
+      });
+
+      return {
+        rowId: row._id,
+        receivedDate: row.receivedDate,
+        formattedDate: formatReceiptDate(row.receivedDate),
+        openingQuantity: roundQty(row.openingQuantity),
+        totalUsed: rowUsed,
+        balance: rowBalance,
+      };
+    });
+
+    totalReceived = roundQty(totalReceived);
+    totalUsed = roundQty(totalUsed);
+    const totalBalance = roundQty(Math.max(0, totalReceived - totalUsed));
+
+    let avgDailyUsage = 0;
+    if (totalUsed > 0 && earliestActiveStart && effectiveEnd >= earliestActiveStart) {
+      const spanDays = Math.max(1, diffDaysInclusive(earliestActiveStart, effectiveEnd));
+      avgDailyUsage = Math.round((totalUsed / spanDays) * 100) / 100;
+    }
+
+    let estimatedDaysLeft: number | null = null;
+    let estimatedRefillDate: string | null = null;
+
+    if (totalBalance <= 0) {
+      estimatedDaysLeft = 0;
+      estimatedRefillDate = formatReceiptDate(todayDateStr);
+    } else if (avgDailyUsage > 0) {
+      estimatedDaysLeft = Math.round((totalBalance / avgDailyUsage) * 10) / 10;
+      const wholeDays = Math.max(0, Math.floor(totalBalance / avgDailyUsage));
+      estimatedRefillDate = formatReceiptDate(addDaysToIsoDate(todayDateStr, wholeDays));
+    }
+
+    let status: 'out' | 'low' | 'healthy' = 'healthy';
+    if (totalBalance <= 0) {
+      status = 'out';
+    } else if (
+      group.lowStockThreshold !== null
+        ? totalBalance < group.lowStockThreshold
+        : estimatedDaysLeft !== null && estimatedDaysLeft <= 3
+    ) {
+      status = 'low';
+    }
+
+    summaries.push({
+      key,
+      itemName: group.itemName,
+      unit: group.unit,
+      totalReceived,
+      totalUsed,
+      totalBalance,
+      avgDailyUsage,
+      estimatedDaysLeft,
+      estimatedRefillDate,
+      lowStockThreshold: group.lowStockThreshold,
+      status,
+      batches,
+      deliveryLog,
+    });
+  }
+
+  // Sort: out of stock first, then low stock, then healthy
+  const rank = { out: 0, low: 1, healthy: 2 };
+  return summaries.sort((a, b) => rank[a.status] - rank[b.status]);
+}

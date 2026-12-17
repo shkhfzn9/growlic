@@ -25,6 +25,7 @@ import {
   Calendar,
   Boxes,
   BarChart3,
+  FileSpreadsheet,
 } from 'lucide-react';
 
 interface SidebarProps {
@@ -39,6 +40,7 @@ const navLinks = [
   { href: '/admin/dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { href: '/admin/pnl', label: 'Profit & Loss', icon: BarChart3 },
   { href: '/admin/inventory', label: 'Inventory & Analytics', icon: Boxes },
+  { href: '/admin/stock-sheet', label: 'Stock Sheet', icon: FileSpreadsheet },
   { href: '/admin/expense', label: 'Expense Tracker', icon: Wallet },
   { href: '/admin/discounts', label: 'Discounts & Offers', icon: Percent },
   { href: '/admin/menu', label: 'Menu', icon: UtensilsCrossed },
