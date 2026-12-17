@@ -1,6 +1,7 @@
 import * as stockRepo from './repository';
 import {
   IStockSheetRow,
+  StockCategory,
   StockSheetMonthData,
   AddDeliveryRowInput,
   UpdateDayUsageInput,
@@ -10,6 +11,7 @@ import {
   getPreviousMonthKey,
   calculateRowUsageAndBalance,
   buildCarryOverPayloads,
+  normalizeStockCategory,
   roundQty,
 } from './helpers';
 import { ValidationError, NotFoundError } from '@/shared/errors';
@@ -118,6 +120,7 @@ export async function addDeliveryRow(
 
   const cleanUnit = (input.unit || '').trim();
   const cleanQty = roundQty(openingQuantity);
+  const cleanCategory = normalizeStockCategory(input.category);
   const cleanThreshold =
     input.lowStockThreshold !== undefined &&
     input.lowStockThreshold !== null &&
@@ -155,6 +158,7 @@ export async function addDeliveryRow(
       latestReceivedDate: latestDate,
       deliveries: updatedDeliveries,
       lowStockThreshold: cleanThreshold,
+      category: input.category ? cleanCategory : undefined,
     });
 
     if (!merged) {
@@ -167,6 +171,7 @@ export async function addDeliveryRow(
     restaurantId,
     monthKey: input.monthKey,
     itemName,
+    category: cleanCategory,
     openingQuantity: cleanQty,
     unit: cleanUnit,
     receivedDate: input.receivedDate,
@@ -198,6 +203,22 @@ export async function updateItemLowStockThreshold(
       : roundQty(Math.max(0, Number(threshold)));
 
   await stockRepo.updateItemThreshold(restaurantId, monthKey, itemName.trim(), cleanThreshold, unit);
+}
+
+export async function updateItemCategory(
+  restaurantId: string,
+  monthKey: string,
+  itemName: string,
+  category: StockCategory | string,
+  unit?: string
+): Promise<StockCategory> {
+  if (!restaurantId) throw new ValidationError('Restaurant ID is required');
+  validateMonthKey(monthKey);
+  if (!itemName.trim()) throw new ValidationError('Item name is required');
+
+  const cleanCategory = normalizeStockCategory(category);
+  await stockRepo.updateItemCategory(restaurantId, monthKey, itemName.trim(), cleanCategory, unit);
+  return cleanCategory;
 }
 
 function normalizeAndApplyDayUpdate(

@@ -5,6 +5,7 @@ import {
   getMonthSheet,
   addDeliveryRow,
   updateItemLowStockThreshold,
+  updateItemCategory,
 } from './service';
 import * as stockRepo from './repository';
 
@@ -240,5 +241,18 @@ describe('stockSheet service', () => {
         { rowId: '507f1f77bcf86cd799439011', day: 8, value: 4 },
       ])
     ).rejects.toThrow(/exceeds remaining balance/i);
+  });
+
+  it('persists normalized category tags for stock items', async () => {
+    vi.mocked(stockRepo.updateItemCategory).mockResolvedValue(undefined);
+    const saved = await updateItemCategory(restaurantId, '2026-12', 'Sezwan', 'sauces', 'packet');
+    expect(saved).toBe('Sauces');
+    expect(stockRepo.updateItemCategory).toHaveBeenCalledWith(
+      restaurantId,
+      '2026-12',
+      'Sezwan',
+      'Sauces',
+      'packet'
+    );
   });
 });

@@ -31,9 +31,10 @@ import {
   deleteStockRowAction,
   syncCarryOverAction,
   updateStockItemThresholdAction,
+  updateStockItemCategoryAction,
 } from '@/actions/stockSheet';
 import { getRestaurantDetails } from '@/actions/auth';
-import { IStockSheetRow } from '../types';
+import { IStockSheetRow, STOCK_CATEGORIES, StockCategory } from '../types';
 import {
   calculateRowUsageAndBalance,
   computeItemHealthSummaries,
@@ -48,6 +49,9 @@ import {
   getDaysInMonth,
   getNextMonthKey,
   getPreviousMonthKey,
+  groupItemsByCategory,
+  inferStockCategoryFromName,
+  normalizeStockCategory,
   parseDateMonthYearToIso,
   roundQty,
 } from '../helpers';
@@ -73,6 +77,26 @@ import {
 } from '../localCache';
 
 const QUICK_UNITS = ['packet', 'kg', 'g', 'litre', 'ml', 'bottle', 'pcs', 'box'];
+
+const CATEGORY_BADGE_STYLES: Record<StockCategory, string> = {
+  Veg: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+  Meat: 'bg-rose-50 text-rose-800 border-rose-200',
+  Chicken: 'bg-orange-50 text-orange-800 border-orange-200',
+  Sauces: 'bg-red-50 text-red-800 border-red-200',
+  Packaging: 'bg-sky-50 text-sky-800 border-sky-200',
+  Spices: 'bg-amber-50 text-amber-800 border-amber-200',
+  Other: 'bg-slate-100 text-slate-700 border-slate-200',
+};
+
+const CATEGORY_BAND_STYLES: Record<StockCategory, string> = {
+  Veg: 'bg-emerald-50/90 text-emerald-950 border-emerald-300',
+  Meat: 'bg-rose-50/90 text-rose-950 border-rose-300',
+  Chicken: 'bg-orange-50/90 text-orange-950 border-orange-300',
+  Sauces: 'bg-red-50/90 text-red-950 border-red-300',
+  Packaging: 'bg-sky-50/90 text-sky-950 border-sky-300',
+  Spices: 'bg-amber-50/90 text-amber-950 border-amber-300',
+  Other: 'bg-slate-100 text-slate-800 border-slate-300',
+};
 
 export default function StockSheetPage() {
   const auth = useSelector((state: RootState) => state.auth);
@@ -127,6 +151,8 @@ export default function StockSheetPage() {
   const [showAddModal, setShowAddModal] = useState<boolean>(false);
   const [isRestockMode, setIsRestockMode] = useState<boolean>(false);
   const [newItemName, setNewItemName] = useState<string>('');
+  const [newCategory, setNewCategory] = useState<StockCategory>('Veg');
+  const categoryTouchedRef = useRef<boolean>(false);
   const [newQty, setNewQty] = useState<string>('');
   const [newUnit, setNewUnit] = useState<string>('packet');
   const [newDate, setNewDate] = useState<string>(todayStr);
@@ -137,6 +163,7 @@ export default function StockSheetPage() {
 
   // Search & Filter + Inline Threshold / Date Edit
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [categoryFilter, setCategoryFilter] = useState<'all' | StockCategory>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | 'refill' | 'healthy'>('all');
   const [editingThresholdKey, setEditingThresholdKey] = useState<string | null>(null);
   const [thresholdDraft, setThresholdDraft] = useState<string>('');
@@ -541,27 +568,64 @@ export default function StockSheetPage() {
     [itemHealthSummaries]
   );
 
+  const categoryCounts = useMemo(() => {
+    const counts: Record<StockCategory, number> = {
+      Veg: 0,
+      Meat: 0,
+      Chicken: 0,
+      Sauces: 0,
+      Packaging: 0,
+      Spices: 0,
+      Other: 0,
+    };
+    itemHealthSummaries.forEach((s) => {
+      counts[normalizeStockCategory(s.category)] += 1;
+    });
+    return counts;
+  }, [itemHealthSummaries]);
+
   const filteredSummaries = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return itemHealthSummaries.filter((s) => {
+      if (categoryFilter !== 'all' && normalizeStockCategory(s.category) !== categoryFilter) {
+        return false;
+      }
       if (q && !s.itemName.toLowerCase().includes(q)) return false;
       if (statusFilter === 'refill') return s.status === 'out' || s.status === 'low';
       if (statusFilter === 'healthy') return s.status === 'healthy';
       return true;
     });
-  }, [itemHealthSummaries, searchQuery, statusFilter]);
+  }, [itemHealthSummaries, categoryFilter, searchQuery, statusFilter]);
+
+  const groupedSummaries = useMemo(
+    () => groupItemsByCategory(filteredSummaries),
+    [filteredSummaries]
+  );
 
   const visibleRowIds = useMemo(() => {
-    if (!searchQuery.trim() && statusFilter === 'all') return null;
+    if (!searchQuery.trim() && statusFilter === 'all' && categoryFilter === 'all') return null;
     const ids = new Set<string>();
     filteredSummaries.forEach((s) => s.batches.forEach((b) => ids.add(b.rowId)));
     return ids;
-  }, [filteredSummaries, searchQuery, statusFilter]);
+  }, [filteredSummaries, searchQuery, statusFilter, categoryFilter]);
 
   const visibleRows = useMemo(() => {
     if (!visibleRowIds) return liveRows;
     return liveRows.filter((r) => visibleRowIds.has(r._id));
   }, [liveRows, visibleRowIds]);
+
+  const groupedVisibleRows = useMemo(() => groupItemsByCategory(visibleRows), [visibleRows]);
+
+  const orderedVisibleRows = useMemo(
+    () => groupedVisibleRows.flatMap((g) => g.items),
+    [groupedVisibleRows]
+  );
+
+  const orderedRowIndexMap = useMemo(() => {
+    const map = new Map<string, number>();
+    orderedVisibleRows.forEach((r, idx) => map.set(r._id, idx));
+    return map;
+  }, [orderedVisibleRows]);
 
   const activeEditingContext = useMemo(() => {
     if (!editingCell) return null;
@@ -585,6 +649,8 @@ export default function StockSheetPage() {
   const openAddModal = () => {
     setIsRestockMode(false);
     setNewItemName('');
+    setNewCategory(categoryFilter !== 'all' ? categoryFilter : 'Veg');
+    categoryTouchedRef.current = categoryFilter !== 'all';
     setNewQty('');
     setNewUnit('packet');
     setNewDate(defaultModalDate);
@@ -597,10 +663,15 @@ export default function StockSheetPage() {
   const openRestockModal = (
     itemName: string,
     unit: string,
-    existingThreshold?: number | null
+    existingThreshold?: number | null,
+    existingCategory?: StockCategory
   ) => {
     setIsRestockMode(true);
     setNewItemName(itemName);
+    setNewCategory(
+      existingCategory || inferStockCategoryFromName(itemName) || 'Other'
+    );
+    categoryTouchedRef.current = true;
     setNewQty('');
     setNewUnit(unit || 'packet');
     setNewDate(defaultModalDate);
@@ -645,6 +716,7 @@ export default function StockSheetPage() {
       const saved = await addStockDeliveryAction({
         monthKey,
         itemName: newItemName.trim(),
+        category: newCategory,
         openingQuantity: qtyNum,
         unit: newUnit.trim(),
         receivedDate: parsedIsoDate,
@@ -718,7 +790,7 @@ export default function StockSheetPage() {
         daysInMonth,
         rows: prevRows.map((r) =>
           r.itemName.trim().toLowerCase() === lowerName &&
-          (r.unit || '').trim().toLowerCase() === lowerUnit
+            (r.unit || '').trim().toLowerCase() === lowerUnit
             ? { ...r, lowStockThreshold: cleanVal }
             : r
         ),
@@ -733,6 +805,37 @@ export default function StockSheetPage() {
     } catch (err) {
       setRows(prevRows);
       setError(err instanceof Error ? err.message : 'Failed to update threshold');
+    }
+  };
+
+  const handleChangeItemCategory = async (
+    itemName: string,
+    unit: string,
+    nextCategory: StockCategory
+  ) => {
+    const lowerName = itemName.trim().toLowerCase();
+    const lowerUnit = (unit || '').trim().toLowerCase();
+    const prevRows = rows;
+    const nextRows = prevRows.map((r) =>
+      r.itemName.trim().toLowerCase() === lowerName &&
+      (r.unit || '').trim().toLowerCase() === lowerUnit
+        ? { ...r, category: nextCategory }
+        : r
+    );
+    setRows(nextRows);
+
+    try {
+      await updateStockItemCategoryAction(monthKey, itemName, nextCategory, unit);
+      writeMonthSnapshot(cacheScopeRef.current, {
+        monthKey,
+        daysInMonth,
+        rows: nextRows,
+        hasPreviousMonthRows,
+      });
+      showToast(`Tagged ${itemName} as ${nextCategory}`);
+    } catch (err) {
+      setRows(prevRows);
+      setError(err instanceof Error ? err.message : 'Failed to update tag');
     }
   };
 
@@ -926,8 +1029,13 @@ export default function StockSheetPage() {
     }
   };
 
+  const getExportRows = () =>
+    categoryFilter === 'all' && !searchQuery.trim() && statusFilter === 'all'
+      ? rows
+      : orderedVisibleRows;
+
   const handleExportExcel = () => {
-    downloadStockSheetExcel({ monthKey, daysInMonth, rows, restaurantName });
+    downloadStockSheetExcel({ monthKey, daysInMonth, rows: getExportRows(), restaurantName });
     showToast('Excel sheet downloaded');
   };
 
@@ -935,7 +1043,7 @@ export default function StockSheetPage() {
     if (exportingImage) return;
     setExportingImage(true);
     try {
-      await downloadStockSheetImage({ monthKey, daysInMonth, rows, restaurantName });
+      await downloadStockSheetImage({ monthKey, daysInMonth, rows: getExportRows(), restaurantName });
       showToast('Image downloaded');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to export image');
@@ -948,7 +1056,7 @@ export default function StockSheetPage() {
     if (sharing) return;
     setSharing(true);
     try {
-      const mode = await shareStockSheet({ monthKey, daysInMonth, rows, restaurantName });
+      const mode = await shareStockSheet({ monthKey, daysInMonth, rows: getExportRows(), restaurantName });
       showToast(mode === 'shared' ? 'Shared Stock Sheet' : 'Summary copied & image downloaded');
     } catch (err) {
       if (!(err instanceof Error && err.name === 'AbortError')) {
@@ -1158,7 +1266,12 @@ export default function StockSheetPage() {
                 <button
                   type="button"
                   onClick={() =>
-                    openRestockModal(item.itemName, item.unit, item.lowStockThreshold)
+                    openRestockModal(
+                      item.itemName,
+                      item.unit,
+                      item.lowStockThreshold,
+                      item.category
+                    )
                   }
                   className="inline-flex items-center gap-1 px-2.5 py-1 bg-[#C0181A] hover:bg-[#A01416] text-white font-bold text-[11px] rounded-lg transition-colors cursor-pointer shrink-0 touch-manipulation"
                 >
@@ -1171,51 +1284,88 @@ export default function StockSheetPage() {
         </div>
       )}
 
-      {/* Search & Filter Bar */}
+      {/* Category Tag Segregation Tabs + Search & Status Filter */}
       {!loading && rows.length > 0 && (
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-          <div className="relative w-full sm:flex-1 sm:max-w-sm">
-            <Search className="w-3.5 h-3.5 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              placeholder="Search stock item (e.g. Sezwan)..."
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full text-xs font-semibold pl-8 pr-3 py-2 bg-white border border-gray-200 rounded-xl focus:border-[#C0181A] outline-none"
-            />
+        <div className="flex flex-col gap-2.5">
+          {/* Category Segregation Tabs */}
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+            <button
+              type="button"
+              onClick={() => setCategoryFilter('all')}
+              className={`px-3 py-1.5 text-xs font-extrabold rounded-xl whitespace-nowrap border transition-colors cursor-pointer touch-manipulation ${
+                categoryFilter === 'all'
+                  ? 'bg-[#C0181A] text-white border-[#C0181A]'
+                  : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
+              }`}
+            >
+              All Categories ({itemHealthSummaries.length})
+            </button>
+            {STOCK_CATEGORIES.filter((cat) => cat !== 'Other' || categoryCounts.Other > 0).map(
+              (cat) => {
+                const count = categoryCounts[cat];
+                const isActive = categoryFilter === cat;
+                return (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setCategoryFilter(cat)}
+                    className={`px-3 py-1.5 text-xs font-bold rounded-xl whitespace-nowrap border transition-colors cursor-pointer touch-manipulation ${
+                      isActive
+                        ? 'bg-gray-900 text-white border-gray-900'
+                        : `${CATEGORY_BADGE_STYLES[cat]} hover:opacity-85`
+                    }`}
+                  >
+                    {cat} ({count})
+                  </button>
+                );
+              }
+            )}
           </div>
 
-          <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
-            <button
-              type="button"
-              onClick={() => setStatusFilter('all')}
-              className={`px-3 py-1.5 text-xs font-bold rounded-xl whitespace-nowrap transition-colors cursor-pointer touch-manipulation ${statusFilter === 'all'
-                ? 'bg-gray-900 text-white'
-                : 'bg-white border border-gray-200 text-gray-700 hover:bg-gray-50'
-                }`}
-            >
-              All ({itemHealthSummaries.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setStatusFilter('refill')}
-              className={`px-3 py-1.5 text-xs font-bold rounded-xl whitespace-nowrap transition-colors cursor-pointer touch-manipulation ${statusFilter === 'refill'
-                ? 'bg-amber-600 text-white'
-                : 'bg-white border border-gray-200 text-amber-800 hover:bg-amber-50'
-                }`}
-            >
-              Refill Needed ({refillAlertItems.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setStatusFilter('healthy')}
-              className={`px-3 py-1.5 text-xs font-bold rounded-xl whitespace-nowrap transition-colors cursor-pointer touch-manipulation ${statusFilter === 'healthy'
-                ? 'bg-emerald-700 text-white'
-                : 'bg-white border border-gray-200 text-emerald-800 hover:bg-emerald-50'
-                }`}
-            >
-              In Stock ({itemHealthSummaries.length - refillAlertItems.length})
-            </button>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div className="relative w-full sm:flex-1 sm:max-w-sm">
+              <Search className="w-3.5 h-3.5 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                placeholder="Search stock item (e.g. Sezwan)..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                className="w-full text-xs font-semibold pl-8 pr-3 py-2 bg-white border border-gray-200 rounded-xl focus:border-[#C0181A] outline-none"
+              />
+            </div>
+
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+              <button
+                type="button"
+                onClick={() => setStatusFilter('all')}
+                className={`px-3 py-1.5 text-xs font-bold rounded-xl whitespace-nowrap transition-colors cursor-pointer touch-manipulation ${statusFilter === 'all'
+                  ? 'bg-gray-900 text-white'
+                  : 'bg-white border border-gray-200 text-gray-700 hover:bg-gray-50'
+                  }`}
+              >
+                All ({itemHealthSummaries.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setStatusFilter('refill')}
+                className={`px-3 py-1.5 text-xs font-bold rounded-xl whitespace-nowrap transition-colors cursor-pointer touch-manipulation ${statusFilter === 'refill'
+                  ? 'bg-amber-600 text-white'
+                  : 'bg-white border border-gray-200 text-amber-800 hover:bg-amber-50'
+                  }`}
+              >
+                Refill Needed ({refillAlertItems.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setStatusFilter('healthy')}
+                className={`px-3 py-1.5 text-xs font-bold rounded-xl whitespace-nowrap transition-colors cursor-pointer touch-manipulation ${statusFilter === 'healthy'
+                  ? 'bg-emerald-700 text-white'
+                  : 'bg-white border border-gray-200 text-emerald-800 hover:bg-emerald-50'
+                  }`}
+              >
+                In Stock ({itemHealthSummaries.length - refillAlertItems.length})
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -1328,7 +1478,7 @@ export default function StockSheetPage() {
               </thead>
 
               <tbody>
-                {visibleRows.length === 0 ? (
+                {orderedVisibleRows.length === 0 ? (
                   <tr>
                     <td
                       colSpan={3 + daysInMonth}
@@ -1340,15 +1490,32 @@ export default function StockSheetPage() {
                           <strong className="text-slate-800">+ New Delivery</strong> to add the first row.
                         </>
                       ) : (
-                        'No items match the current search or filter.'
+                        'No items match the current category, search, or filter.'
                       )}
                     </td>
                   </tr>
                 ) : (
-                  visibleRows.map((row, rowIdx) => {
-                    const rowBg = rowIdx % 2 === 1 ? 'bg-[#FAF7F0]' : 'bg-[#FFFDF9]';
-                    return (
-                      <tr key={row._id} className={`${rowBg} group`}>
+                  groupedVisibleRows.map((group) => (
+                    <React.Fragment key={`cat-group-${group.category}`}>
+                      {/* Full-width Category Section Header inside Register (preserves exact columns) */}
+                      <tr>
+                        <td
+                          colSpan={3 + daysInMonth}
+                          className={`px-2.5 sm:px-3 py-1.5 text-[11px] font-black uppercase tracking-wider border-b ${CATEGORY_BAND_STYLES[group.category]}`}
+                        >
+                          <span className="sticky left-2.5 sm:left-3 inline-flex items-center gap-2">
+                            <span>{group.category}</span>
+                            <span className="text-[10px] font-bold opacity-75">
+                              ({group.items.length} {group.items.length === 1 ? 'item' : 'items'})
+                            </span>
+                          </span>
+                        </td>
+                      </tr>
+                      {group.items.map((row) => {
+                        const visualRowIdx = orderedRowIndexMap.get(row._id) ?? 0;
+                        const rowBg = visualRowIdx % 2 === 1 ? 'bg-[#FAF7F0]' : 'bg-[#FFFDF9]';
+                        return (
+                          <tr key={row._id} className={`${rowBg} group`}>
                         {/* Frozen ITEM */}
                         <td
                           className={`sticky left-0 z-10 ${rowBg} w-[96px] min-w-[96px] max-w-[96px] sm:w-[140px] sm:min-w-[140px] sm:max-w-[140px] px-2 sm:px-3 py-2 font-bold text-[11px] sm:text-xs text-slate-900 border-b border-r border-slate-400`}
@@ -1474,18 +1641,17 @@ export default function StockSheetPage() {
                           return (
                             <td
                               key={day}
-                              className={`w-11 min-w-[44px] sm:w-10 sm:min-w-[40px] h-10 sm:h-9 p-0 text-center border-b border-r border-slate-300 transition-colors ${
-                                isEditing
-                                  ? 'ring-2 ring-inset ring-[#C0181A] bg-white'
-                                  : isUnsaved
+                              className={`w-11 min-w-[44px] sm:w-10 sm:min-w-[40px] h-10 sm:h-9 p-0 text-center border-b border-r border-slate-300 transition-colors ${isEditing
+                                ? 'ring-2 ring-inset ring-[#C0181A] bg-white'
+                                : isUnsaved
                                   ? 'ring-1 ring-inset ring-amber-500 bg-amber-50/80'
                                   : isUsedCell
-                                  ? 'bg-[#FFE4E6]'
-                                  : isToday
-                                    ? 'bg-amber-50/70'
-                                    : status !== 'editable'
-                                      ? 'bg-slate-100/50'
-                                      : 'hover:bg-amber-50/50'
+                                    ? 'bg-[#FFE4E6]'
+                                    : isToday
+                                      ? 'bg-amber-50/70'
+                                      : status !== 'editable'
+                                        ? 'bg-slate-100/50'
+                                        : 'hover:bg-amber-50/50'
                                 }`}
                             >
                               <input
@@ -1527,8 +1693,11 @@ export default function StockSheetPage() {
                                   } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
                                     e.preventDefault();
                                     void commitCellEdit(undefined, { rowId: row._id, day }, true);
+                                    const currentIdx = orderedRowIndexMap.get(row._id) ?? -1;
                                     const targetRow =
-                                      visibleRows[rowIdx + (e.key === 'ArrowDown' ? 1 : -1)];
+                                      orderedVisibleRows[
+                                        currentIdx + (e.key === 'ArrowDown' ? 1 : -1)
+                                      ];
                                     if (targetRow) {
                                       cellInputRefs.current[`${targetRow._id}:${day}`]?.focus();
                                     }
@@ -1557,8 +1726,10 @@ export default function StockSheetPage() {
                           );
                         })}
                       </tr>
-                    );
-                  })
+                        );
+                      })}
+                    </React.Fragment>
+                  ))
                 )}
               </tbody>
             </table>
@@ -1588,72 +1759,110 @@ export default function StockSheetPage() {
             Balances will appear here once deliveries are added.
           </p>
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
-            {filteredSummaries.map((item) => {
-              const isEditingThreshold = editingThresholdKey === item.key;
-              return (
-                <div
-                  key={`item-sum-${item.key}`}
-                  className={`border rounded-2xl p-4 flex flex-col gap-3 bg-[#FAFBFC] ${item.status === 'out'
-                    ? 'border-red-300 bg-red-50/40'
-                    : item.status === 'low'
-                      ? 'border-amber-300 bg-amber-50/30'
-                      : 'border-gray-200'
-                    }`}
-                >
-                  {/* Card Header */}
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <h3 className="font-black text-sm text-gray-900 truncate">
-                          {item.itemName}
-                        </h3>
-                        <span
-                          className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full ${item.status === 'out'
-                            ? 'bg-red-100 text-red-800'
-                            : item.status === 'low'
-                              ? 'bg-amber-100 text-amber-900'
-                              : 'bg-emerald-100 text-emerald-800'
-                            }`}
-                        >
-                          {item.status === 'out'
-                            ? 'Out of Stock'
-                            : item.status === 'low'
-                              ? 'Refill Soon'
-                              : 'Healthy'}
-                        </span>
-                      </div>
+          <div className="flex flex-col gap-5">
+            {groupedSummaries.map((catGroup) => (
+              <div key={`summary-cat-${catGroup.category}`} className="flex flex-col gap-2.5">
+                <div className="flex items-center gap-2">
+                  <span
+                    className={`text-[11px] font-black uppercase tracking-wider px-2.5 py-0.5 rounded-lg border ${CATEGORY_BADGE_STYLES[catGroup.category]}`}
+                  >
+                    {catGroup.category}
+                  </span>
+                  <span className="text-[11px] font-semibold text-gray-400">
+                    {catGroup.items.length} {catGroup.items.length === 1 ? 'item' : 'items'}
+                  </span>
+                </div>
 
-                      <p className="text-[11px] text-gray-500 font-medium mt-1">
-                        {item.avgDailyUsage > 0 ? (
-                          <>
-                            Avg <strong>{formatQuantityWithUnit(item.avgDailyUsage, item.unit)}</strong>/day
-                            {item.estimatedDaysLeft !== null && (
-                              <>
-                                {' '}•{' '}
-                                <strong>~{item.estimatedDaysLeft} days</strong> left
-                                {item.estimatedRefillDate ? ` (Refill by ${item.estimatedRefillDate})` : ''}
-                              </>
-                            )}
-                          </>
-                        ) : (
-                          'No usage logged yet this month'
-                        )}
-                      </p>
-                    </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
+                  {catGroup.items.map((item) => {
+                    const isEditingThreshold = editingThresholdKey === item.key;
+                    return (
+                      <div
+                        key={`item-sum-${item.key}`}
+                        className={`border rounded-2xl p-4 flex flex-col gap-3 bg-[#FAFBFC] ${item.status === 'out'
+                          ? 'border-red-300 bg-red-50/40'
+                          : item.status === 'low'
+                            ? 'border-amber-300 bg-amber-50/30'
+                            : 'border-gray-200'
+                          }`}
+                      >
+                        {/* Card Header */}
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <h3 className="font-black text-sm text-gray-900 truncate">
+                                {item.itemName}
+                              </h3>
+                              <select
+                                value={item.category}
+                                onChange={(e) =>
+                                  void handleChangeItemCategory(
+                                    item.itemName,
+                                    item.unit,
+                                    e.target.value as StockCategory
+                                  )
+                                }
+                                aria-label={`Category tag for ${item.itemName}`}
+                                title="Change category tag"
+                                className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full border outline-none cursor-pointer ${CATEGORY_BADGE_STYLES[item.category]}`}
+                              >
+                                {STOCK_CATEGORIES.map((c) => (
+                                  <option key={c} value={c}>
+                                    {c}
+                                  </option>
+                                ))}
+                              </select>
+                              <span
+                                className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full ${item.status === 'out'
+                                  ? 'bg-red-100 text-red-800'
+                                  : item.status === 'low'
+                                    ? 'bg-amber-100 text-amber-900'
+                                    : 'bg-emerald-100 text-emerald-800'
+                                  }`}
+                              >
+                                {item.status === 'out'
+                                  ? 'Out of Stock'
+                                  : item.status === 'low'
+                                    ? 'Refill Soon'
+                                    : 'Healthy'}
+                              </span>
+                            </div>
 
-                    <button
-                      type="button"
-                      onClick={() =>
-                        openRestockModal(item.itemName, item.unit, item.lowStockThreshold)
-                      }
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-gray-900 hover:bg-[#C0181A] text-white text-[11px] font-bold rounded-xl transition-colors cursor-pointer shrink-0"
-                      title={`Add new delivery row for ${item.itemName}`}
-                    >
-                      <PackagePlus className="w-3.5 h-3.5" />
-                      <span>Restock</span>
-                    </button>
-                  </div>
+                            <p className="text-[11px] text-gray-500 font-medium mt-1">
+                              {item.avgDailyUsage > 0 ? (
+                                <>
+                                  Avg <strong>{formatQuantityWithUnit(item.avgDailyUsage, item.unit)}</strong>/day
+                                  {item.estimatedDaysLeft !== null && (
+                                    <>
+                                      {' '}•{' '}
+                                      <strong>~{item.estimatedDaysLeft} days</strong> left
+                                      {item.estimatedRefillDate ? ` (Refill by ${item.estimatedRefillDate})` : ''}
+                                    </>
+                                  )}
+                                </>
+                              ) : (
+                                'No usage logged yet this month'
+                              )}
+                            </p>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() =>
+                              openRestockModal(
+                                item.itemName,
+                                item.unit,
+                                item.lowStockThreshold,
+                                item.category
+                              )
+                            }
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-gray-900 hover:bg-[#C0181A] text-white text-[11px] font-bold rounded-xl transition-colors cursor-pointer shrink-0"
+                            title={`Add new delivery row for ${item.itemName}`}
+                          >
+                            <PackagePlus className="w-3.5 h-3.5" />
+                            <span>Restock</span>
+                          </button>
+                        </div>
 
                   {/* Totals Strip */}
                   <div className="grid grid-cols-3 gap-2 bg-white border border-gray-200 rounded-xl p-2.5 text-center">
@@ -1774,6 +1983,9 @@ export default function StockSheetPage() {
                 </div>
               );
             })}
+                </div>
+              </div>
+            ))}
           </div>
         )}
       </div>
@@ -1809,7 +2021,21 @@ export default function StockSheetPage() {
                   list="stock-item-suggestions"
                   placeholder="e.g. Sezwan"
                   value={newItemName}
-                  onChange={(e) => setNewItemName(e.target.value)}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setNewItemName(val);
+                    if (!categoryTouchedRef.current) {
+                      const existingMatch = itemHealthSummaries.find(
+                        (s) => s.itemName.trim().toLowerCase() === val.trim().toLowerCase()
+                      );
+                      if (existingMatch && existingMatch.category !== 'Other') {
+                        setNewCategory(existingMatch.category);
+                      } else {
+                        const guessed = inferStockCategoryFromName(val);
+                        if (guessed) setNewCategory(guessed);
+                      }
+                    }
+                  }}
                   required
                   autoFocus={!isRestockMode}
                   className="w-full text-sm font-semibold px-3 py-2.5 bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:border-[#C0181A] outline-none"
@@ -1819,6 +2045,33 @@ export default function StockSheetPage() {
                     <option key={name} value={name} />
                   ))}
                 </datalist>
+              </div>
+
+              {/* Category Tag Selector Pills */}
+              <div className="flex flex-col gap-1.5">
+                <label className="text-xs font-bold text-gray-700">CATEGORY TAG *</label>
+                <div className="flex flex-wrap gap-1.5">
+                  {STOCK_CATEGORIES.map((cat) => {
+                    const selected = newCategory === cat;
+                    return (
+                      <button
+                        key={cat}
+                        type="button"
+                        onClick={() => {
+                          categoryTouchedRef.current = true;
+                          setNewCategory(cat);
+                        }}
+                        className={`px-3 py-1.5 text-xs font-bold rounded-xl border transition-all cursor-pointer touch-manipulation ${
+                          selected
+                            ? 'bg-gray-900 text-white border-gray-900 shadow-2xs'
+                            : `${CATEGORY_BADGE_STYLES[cat]} hover:opacity-85`
+                        }`}
+                      >
+                        {cat}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

@@ -10,6 +10,7 @@ export interface IStockSheetRowDocument extends Document {
   restaurantId: string;
   monthKey: string;
   itemName: string;
+  category: string;
   openingQuantity: number;
   unit: string;
   receivedDate: string;
@@ -36,6 +37,7 @@ const StockSheetRowSchema: Schema = new Schema<IStockSheetRowDocument>(
     restaurantId: { type: String, required: true, index: true },
     monthKey: { type: String, required: true, index: true },
     itemName: { type: String, required: true },
+    category: { type: String, default: 'Other' },
     openingQuantity: { type: Number, required: true, min: 0 },
     unit: { type: String, default: '' },
     receivedDate: { type: String, required: true },
@@ -58,7 +60,9 @@ StockSheetRowSchema.index({ restaurantId: 1, monthKey: 1, carriedFromRowId: 1 })
 const existingModel = mongoose.models.StockSheetRow as Model<IStockSheetRowDocument> | undefined;
 if (
   existingModel &&
-  (!existingModel.schema.path('lowStockThreshold') || !existingModel.schema.path('deliveries'))
+  (!existingModel.schema.path('lowStockThreshold') ||
+    !existingModel.schema.path('deliveries') ||
+    !existingModel.schema.path('category'))
 ) {
   delete mongoose.models.StockSheetRow;
 }

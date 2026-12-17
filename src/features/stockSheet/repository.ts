@@ -1,6 +1,7 @@
 import dbConnect from '@/lib/mongodb';
 import StockSheetRow from './model';
-import { IStockSheetRow, StockDeliveryLogEntry } from './types';
+import { IStockSheetRow, StockCategory, StockDeliveryLogEntry } from './types';
+import { normalizeStockCategory } from './helpers';
 import { sanitizeTenantId } from '@/lib/tenant';
 
 export function normalizeStockSheetRow(doc: any): IStockSheetRow {
@@ -33,6 +34,7 @@ export function normalizeStockSheetRow(doc: any): IStockSheetRow {
     restaurantId: plain.restaurantId,
     monthKey: plain.monthKey,
     itemName: plain.itemName,
+    category: normalizeStockCategory(plain.category),
     openingQuantity,
     unit: plain.unit || '',
     receivedDate: plain.receivedDate,
@@ -113,6 +115,7 @@ export async function createRow(data: {
   restaurantId: string;
   monthKey: string;
   itemName: string;
+  category?: StockCategory;
   openingQuantity: number;
   unit: string;
   receivedDate: string;
@@ -134,6 +137,7 @@ export async function createRow(data: {
     restaurantId: cleanRestId,
     monthKey: data.monthKey,
     itemName: data.itemName.trim(),
+    category: normalizeStockCategory(data.category),
     openingQuantity: qty,
     unit: (data.unit || '').trim(),
     receivedDate: data.receivedDate,
@@ -161,6 +165,7 @@ export async function appendDeliveryToRow(
     latestReceivedDate: string;
     deliveries: StockDeliveryLogEntry[];
     lowStockThreshold?: number | null;
+    category?: StockCategory;
   }
 ): Promise<IStockSheetRow | null> {
   await dbConnect();
@@ -172,6 +177,9 @@ export async function appendDeliveryToRow(
   };
   if (payload.lowStockThreshold !== undefined && payload.lowStockThreshold !== null) {
     updateFields.lowStockThreshold = payload.lowStockThreshold;
+  }
+  if (payload.category && payload.category !== 'Other') {
+    updateFields.category = payload.category;
   }
   const doc = await StockSheetRow.findOneAndUpdate(
     { _id: rowId, restaurantId: sanitizeTenantId(restaurantId) },
@@ -186,6 +194,7 @@ export async function insertManyRows(
     restaurantId: string;
     monthKey: string;
     itemName: string;
+    category?: StockCategory;
     openingQuantity: number;
     unit: string;
     receivedDate: string;
@@ -278,16 +287,14 @@ export async function batchUpdateDayUsage(
   return findByIds(cleanRestId, Array.from(byRow.keys()));
 }
 
-export async function updateItemThreshold(
+function buildItemMonthQuery(
   restaurantId: string,
   monthKey: string,
   itemName: string,
-  threshold: number | null,
   unit?: string
-): Promise<void> {
-  await dbConnect();
+): Record<string, unknown> {
   const escaped = itemName.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const query: Record<string, any> = {
+  const query: Record<string, unknown> = {
     restaurantId: sanitizeTenantId(restaurantId),
     monthKey,
     itemName: { $regex: `^${escaped}$`, $options: 'i' },
@@ -296,7 +303,33 @@ export async function updateItemThreshold(
     const escapedUnit = unit.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     query.unit = { $regex: `^${escapedUnit}$`, $options: 'i' };
   }
-  await StockSheetRow.updateMany(query, { $set: { lowStockThreshold: threshold } });
+  return query;
+}
+
+export async function updateItemThreshold(
+  restaurantId: string,
+  monthKey: string,
+  itemName: string,
+  threshold: number | null,
+  unit?: string
+): Promise<void> {
+  await dbConnect();
+  await StockSheetRow.updateMany(buildItemMonthQuery(restaurantId, monthKey, itemName, unit), {
+    $set: { lowStockThreshold: threshold },
+  });
+}
+
+export async function updateItemCategory(
+  restaurantId: string,
+  monthKey: string,
+  itemName: string,
+  category: StockCategory,
+  unit?: string
+): Promise<void> {
+  await dbConnect();
+  await StockSheetRow.updateMany(buildItemMonthQuery(restaurantId, monthKey, itemName, unit), {
+    $set: { category: normalizeStockCategory(category) },
+  });
 }
 
 export async function updateReceivedDate(

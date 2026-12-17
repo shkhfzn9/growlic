@@ -3,7 +3,11 @@
 import { cookies } from 'next/headers';
 import { verifyToken } from '@/lib/auth';
 import * as stockSheetService from '@/features/stockSheet';
-import type { AddDeliveryRowInput, UpdateDayUsageInput } from '@/features/stockSheet';
+import type {
+  AddDeliveryRowInput,
+  StockCategory,
+  UpdateDayUsageInput,
+} from '@/features/stockSheet';
 import { validateSession, getAdminByRestaurantId, hasPermission } from '@/features/auth';
 
 async function checkAdminAuth() {
@@ -172,6 +176,32 @@ export async function updateStockItemThresholdAction(
   } catch (error) {
     console.error('Error in updateStockItemThresholdAction:', error);
     const message = error instanceof Error ? error.message : 'Failed to update threshold';
+    throw new Error(message);
+  }
+}
+
+export async function updateStockItemCategoryAction(
+  monthKey: string,
+  itemName: string,
+  category: StockCategory | string,
+  unit?: string
+) {
+  try {
+    const admin = await checkAdminAuth();
+    if (!hasPermission(admin.role, 'edit_menu') && !hasPermission(admin.role, 'manage_orders')) {
+      throw new Error('Forbidden: Insufficient permissions to update stock category');
+    }
+    const cleanCategory = await stockSheetService.updateItemCategory(
+      admin.restaurantId,
+      monthKey,
+      itemName,
+      category,
+      unit
+    );
+    return { success: true, category: cleanCategory };
+  } catch (error) {
+    console.error('Error in updateStockItemCategoryAction:', error);
+    const message = error instanceof Error ? error.message : 'Failed to update category';
     throw new Error(message);
   }
 }

@@ -1,4 +1,79 @@
-import { IStockSheetRow, ItemStockHealthSummary } from './types';
+import {
+  IStockSheetRow,
+  ItemStockHealthSummary,
+  STOCK_CATEGORIES,
+  StockCategory,
+} from './types';
+
+export function normalizeStockCategory(input?: string | null): StockCategory {
+  const cleaned = (input || '').trim().toLowerCase();
+  if (!cleaned) return 'Other';
+  if (cleaned === 'veg' || cleaned === 'vegetable' || cleaned === 'vegetables') return 'Veg';
+  if (cleaned === 'meat' || cleaned === 'mutton') return 'Meat';
+  if (cleaned === 'chicken') return 'Chicken';
+  if (cleaned === 'sauce' || cleaned === 'sauces') return 'Sauces';
+  if (cleaned === 'packaging' || cleaned === 'pack' || cleaned === 'packing') return 'Packaging';
+  if (cleaned === 'spice' || cleaned === 'spices' || cleaned === 'masala') return 'Spices';
+  const exact = STOCK_CATEGORIES.find((c) => c.toLowerCase() === cleaned);
+  return exact || 'Other';
+}
+
+export function inferStockCategoryFromName(itemName: string): StockCategory | null {
+  const lower = (itemName || '').trim().toLowerCase();
+  if (!lower) return null;
+  if (/\b(chicken|breast|thigh|wing|wings|drumstick|lolipop|lollipop)\b/.test(lower)) {
+    return 'Chicken';
+  }
+  if (/\b(mutton|meat|lamb|beef|pork|fish|prawn|prawns|shrimp|keema)\b/.test(lower)) {
+    return 'Meat';
+  }
+  if (
+    /\b(sauce|sauces|sezwan|schezwan|schezuan|chilli\s*sauce|soy|soya|ketchup|mayo|mayonnaise|vinegar|chutney|dip|paste|dressing|marinade)\b/.test(
+      lower
+    )
+  ) {
+    return 'Sauces';
+  }
+  if (
+    /\b(box|boxes|bag|bags|foil|container|cup|cups|straw|napkin|tissue|lid|pouch|pack|packet|packaging|tray|spoon|fork|wrap)\b/.test(
+      lower
+    )
+  ) {
+    return 'Packaging';
+  }
+  if (
+    /\b(spice|spices|masala|chilli|chili|pepper|salt|turmeric|haldi|cumin|jeera|oregano|chilli\s*flakes|seasoning|cardamom|clove|cinnamon|garam|coriander|dhania)\b/.test(
+      lower
+    )
+  ) {
+    return 'Spices';
+  }
+  if (
+    /\b(veg|onion|tomato|cabbage|carrot|paneer|corn|capsicum|mushroom|potato|garlic|ginger|spinach|palak|peas|beans|lemon|coriander|lettuce|cucumber)\b/.test(
+      lower
+    )
+  ) {
+    return 'Veg';
+  }
+  return null;
+}
+
+export function groupItemsByCategory<T extends { category?: StockCategory | string }>(
+  items: T[]
+): Array<{ category: StockCategory; items: T[] }> {
+  const map = new Map<StockCategory, T[]>();
+  for (const cat of STOCK_CATEGORIES) {
+    map.set(cat, []);
+  }
+  for (const item of items) {
+    const cat = normalizeStockCategory(item.category);
+    map.get(cat)!.push(item);
+  }
+  return STOCK_CATEGORIES.map((category) => ({
+    category,
+    items: map.get(category) || [],
+  })).filter((g) => g.items.length > 0);
+}
 
 export function roundQty(val: number): number {
   return Math.round((val + Number.EPSILON) * 1000) / 1000;
@@ -185,6 +260,7 @@ export function buildCarryOverPayloads(
   restaurantId: string;
   monthKey: string;
   itemName: string;
+  category: StockCategory;
   openingQuantity: number;
   unit: string;
   receivedDate: string;
@@ -198,6 +274,7 @@ export function buildCarryOverPayloads(
     restaurantId: string;
     monthKey: string;
     itemName: string;
+    category: StockCategory;
     openingQuantity: number;
     unit: string;
     receivedDate: string;
@@ -217,6 +294,7 @@ export function buildCarryOverPayloads(
       restaurantId: prev.restaurantId,
       monthKey: targetMonthKey,
       itemName: prev.itemName,
+      category: normalizeStockCategory(prev.category),
       openingQuantity: balance,
       unit: prev.unit,
       receivedDate: prev.receivedDate, // Preserve receipt date
@@ -264,6 +342,7 @@ export function computeItemHealthSummaries(
     string,
     {
       itemName: string;
+      category: StockCategory;
       unit: string;
       lowStockThreshold: number | null;
       rows: IStockSheetRow[];
@@ -273,9 +352,11 @@ export function computeItemHealthSummaries(
   for (const row of rows) {
     const key = `${row.itemName.trim().toLowerCase()}__${(row.unit || '').trim().toLowerCase()}`;
     const existing = grouped.get(key);
+    const rowCategory = normalizeStockCategory(row.category);
     if (!existing) {
       grouped.set(key, {
         itemName: row.itemName.trim(),
+        category: rowCategory,
         unit: (row.unit || '').trim(),
         lowStockThreshold:
           row.lowStockThreshold !== undefined && row.lowStockThreshold !== null
@@ -285,6 +366,9 @@ export function computeItemHealthSummaries(
       });
     } else {
       existing.rows.push(row);
+      if (rowCategory !== 'Other') {
+        existing.category = rowCategory;
+      }
       if (row.lowStockThreshold !== undefined && row.lowStockThreshold !== null) {
         existing.lowStockThreshold = Number(row.lowStockThreshold);
       }
@@ -373,6 +457,7 @@ export function computeItemHealthSummaries(
     summaries.push({
       key,
       itemName: group.itemName,
+      category: group.category,
       unit: group.unit,
       totalReceived,
       totalUsed,

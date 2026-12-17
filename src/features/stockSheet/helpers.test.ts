@@ -9,6 +9,9 @@ import {
   getDayCellDisplay,
   buildCarryOverPayloads,
   computeItemHealthSummaries,
+  normalizeStockCategory,
+  inferStockCategoryFromName,
+  groupItemsByCategory,
 } from './helpers';
 import { IStockSheetRow } from './types';
 
@@ -179,5 +182,36 @@ describe('stockSheet helpers', () => {
     };
     const [autoSummary] = computeItemHealthSummaries([autoRunwayRow], '2026-12', '2026-12-18');
     expect(autoSummary.status).toBe('low');
+  });
+
+  it('normalizes, infers, and groups items cleanly across Veg, Meat, Chicken, Sauces, Packaging, and Spices', () => {
+    expect(normalizeStockCategory('sauces')).toBe('Sauces');
+    expect(normalizeStockCategory('CHICKEN')).toBe('Chicken');
+    expect(normalizeStockCategory('unknown')).toBe('Other');
+
+    expect(inferStockCategoryFromName('Sezwan Sauce')).toBe('Sauces');
+    expect(inferStockCategoryFromName('Chicken Breast')).toBe('Chicken');
+    expect(inferStockCategoryFromName('Mutton Keema')).toBe('Meat');
+    expect(inferStockCategoryFromName('Takeaway Box')).toBe('Packaging');
+    expect(inferStockCategoryFromName('Garam Masala')).toBe('Spices');
+    expect(inferStockCategoryFromName('Paneer Cubes')).toBe('Veg');
+
+    const grouped = groupItemsByCategory([
+      { itemName: 'Oregano', category: 'Spices' },
+      { itemName: 'Onion', category: 'Veg' },
+      { itemName: 'Sezwan', category: 'Sauces' },
+      { itemName: 'Box', category: 'Packaging' },
+      { itemName: 'Wings', category: 'Chicken' },
+      { itemName: 'Mutton', category: 'Meat' },
+    ]);
+
+    expect(grouped.map((g) => g.category)).toEqual([
+      'Veg',
+      'Meat',
+      'Chicken',
+      'Sauces',
+      'Packaging',
+      'Spices',
+    ]);
   });
 });

@@ -1,3 +1,15 @@
+export const STOCK_CATEGORIES = [
+  'Veg',
+  'Meat',
+  'Chicken',
+  'Sauces',
+  'Packaging',
+  'Spices',
+  'Other',
+] as const;
+
+export type StockCategory = (typeof STOCK_CATEGORIES)[number];
+
 export interface StockDeliveryLogEntry {
   quantity: number;
   receivedDate: string; // YYYY-MM-DD
@@ -9,6 +21,7 @@ export interface IStockSheetRow {
   restaurantId: string;
   monthKey: string; // YYYY-MM
   itemName: string;
+  category?: StockCategory;
   openingQuantity: number;
   unit: string;
   receivedDate: string; // YYYY-MM-DD (latest or initial delivery receipt date)
@@ -33,6 +46,7 @@ export interface StockBatchBreakdown {
 export interface ItemStockHealthSummary {
   key: string;
   itemName: string;
+  category: StockCategory;
   unit: string;
   totalReceived: number;
   totalUsed: number;
@@ -54,6 +68,7 @@ export interface ItemStockHealthSummary {
 export interface AddDeliveryRowInput {
   monthKey: string;
   itemName: string;
+  category?: StockCategory;
   openingQuantity: number;
   unit: string;
   receivedDate: string; // YYYY-MM-DD

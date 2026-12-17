@@ -5,6 +5,7 @@ import {
   formatQuantityWithUnit,
   formatReceiptDate,
   getDayCellDisplay,
+  groupItemsByCategory,
 } from './helpers';
 
 function escapeXml(value: string): string {
@@ -51,54 +52,73 @@ export function downloadStockSheetExcel(options: {
       ${dayNumCells}
     </Row>`;
 
-  const bodyRowsXml = rows
-    .map((row) => {
-      const qtyText = formatQuantityWithUnit(row.openingQuantity, row.unit);
-      const dateText = formatReceiptDate(row.receivedDate);
-      const dayCells = Array.from({ length: daysInMonth }, (_, i) => {
-        const display = getDayCellDisplay(row, i + 1);
-        if (!display) {
-          return `<Cell ss:StyleID="DayCell"><Data ss:Type="String"></Data></Cell>`;
-        }
-        const num = Number(display);
-        if (display !== '-' && !Number.isNaN(num)) {
-          return `<Cell ss:StyleID="DayCellUsed"><Data ss:Type="Number">${num}</Data></Cell>`;
-        }
-        return `<Cell ss:StyleID="DayCell"><Data ss:Type="String">${escapeXml(display)}</Data></Cell>`;
-      }).join('');
+  const groupedRows = groupItemsByCategory(rows);
+  const showCategoryBands =
+    groupedRows.length > 1 || (groupedRows.length === 1 && groupedRows[0].category !== 'Other');
 
-      return `
+  const bodyRowsXml = groupedRows
+    .map((group) => {
+      const catRowXml = showCategoryBands
+        ? `
+    <Row ss:Height="20">
+      <Cell ss:MergeAcross="${totalCols - 1}" ss:StyleID="CategoryBand"><Data ss:Type="String">${escapeXml(group.category.toUpperCase())} (${group.items.length})</Data></Cell>
+    </Row>`
+        : '';
+
+      const itemRowsXml = group.items
+        .map((row) => {
+          const qtyText = formatQuantityWithUnit(row.openingQuantity, row.unit);
+          const dateText = formatReceiptDate(row.receivedDate);
+          const dayCells = Array.from({ length: daysInMonth }, (_, i) => {
+            const display = getDayCellDisplay(row, i + 1);
+            if (!display) {
+              return `<Cell ss:StyleID="DayCell"><Data ss:Type="String"></Data></Cell>`;
+            }
+            const num = Number(display);
+            if (display !== '-' && !Number.isNaN(num)) {
+              return `<Cell ss:StyleID="DayCellUsed"><Data ss:Type="Number">${num}</Data></Cell>`;
+            }
+            return `<Cell ss:StyleID="DayCell"><Data ss:Type="String">${escapeXml(display)}</Data></Cell>`;
+          }).join('');
+
+          return `
     <Row ss:Height="22">
       <Cell ss:StyleID="ItemCell"><Data ss:Type="String">${escapeXml(row.itemName)}</Data></Cell>
       <Cell ss:StyleID="QtyCell"><Data ss:Type="String">${escapeXml(qtyText)}</Data></Cell>
       <Cell ss:StyleID="DateCell"><Data ss:Type="String">${escapeXml(dateText)}</Data></Cell>
       ${dayCells}
     </Row>`;
+        })
+        .join('');
+
+      return catRowXml + itemRowsXml;
     })
     .join('');
 
-  const summaryRowsXml = rows
-    .map((row) => {
-      const { totalUsed, balance } = calculateRowUsageAndBalance(row);
-      const receivedText = formatQuantityWithUnit(row.openingQuantity, row.unit);
-      const usedText = formatQuantityWithUnit(totalUsed, row.unit);
-      const balanceText = formatQuantityWithUnit(balance, row.unit);
-      const dateText = formatReceiptDate(row.receivedDate);
-      const deliveryLogText =
-        row.deliveries && row.deliveries.length > 1
-          ? ` | Log: ${row.deliveries
-              .map((d) => `${formatReceiptDate(d.receivedDate)} (+${d.quantity})`)
-              .join(', ')}`
-          : '';
-      return `
+  const summaryRowsXml = groupedRows
+    .flatMap((group) =>
+      group.items.map((row) => {
+        const { totalUsed, balance } = calculateRowUsageAndBalance(row);
+        const receivedText = formatQuantityWithUnit(row.openingQuantity, row.unit);
+        const usedText = formatQuantityWithUnit(totalUsed, row.unit);
+        const balanceText = formatQuantityWithUnit(balance, row.unit);
+        const dateText = formatReceiptDate(row.receivedDate);
+        const deliveryLogText =
+          row.deliveries && row.deliveries.length > 1
+            ? ` | Log: ${row.deliveries
+                .map((d) => `${formatReceiptDate(d.receivedDate)} (+${d.quantity})`)
+                .join(', ')}`
+            : '';
+        return `
     <Row ss:Height="20">
-      <Cell ss:StyleID="SummaryCell"><Data ss:Type="String">${escapeXml(row.itemName)}</Data></Cell>
+      <Cell ss:StyleID="SummaryCell"><Data ss:Type="String">[${escapeXml(group.category)}] ${escapeXml(row.itemName)}</Data></Cell>
       <Cell ss:StyleID="SummaryCell"><Data ss:Type="String">${escapeXml(dateText)}</Data></Cell>
       <Cell ss:StyleID="SummaryCell"><Data ss:Type="String">${escapeXml(receivedText)}${escapeXml(deliveryLogText)}</Data></Cell>
       <Cell ss:MergeAcross="2" ss:StyleID="SummaryCell"><Data ss:Type="String">Used: ${escapeXml(usedText)}</Data></Cell>
       <Cell ss:MergeAcross="2" ss:StyleID="SummaryBold"><Data ss:Type="String">Balance: ${escapeXml(balanceText)}</Data></Cell>
     </Row>`;
-    })
+      })
+    )
     .join('');
 
   const xml = `<?xml version="1.0"?>
@@ -196,6 +216,16 @@ export function downloadStockSheetExcel(options: {
   <Style ss:ID="SummaryTitle">
    <Font ss:Bold="1" ss:Size="11" ss:Color="#111827"/>
   </Style>
+  <Style ss:ID="CategoryBand">
+   <Font ss:Bold="1" ss:Size="9" ss:Color="#1E293B"/>
+   <Alignment ss:Horizontal="Left" ss:Vertical="Center"/>
+   <Interior ss:Color="#E2E8F0" ss:Pattern="Solid"/>
+   <Borders>
+    <Border ss:Position="Bottom" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#475569"/>
+    <Border ss:Position="Left" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#374151"/>
+    <Border ss:Position="Right" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#374151"/>
+   </Borders>
+  </Style>
   <Style ss:ID="SummaryCell">
    <Font ss:Size="9" ss:Color="#374151"/>
    <Alignment ss:Horizontal="Left" ss:Vertical="Center"/>
@@ -269,11 +299,19 @@ export async function renderStockSheetPngBlob(options: {
   const dayColW = 34;
   const tableW = itemColW + qtyColW + dateColW + daysInMonth * dayColW;
 
+  const groupedRows = groupItemsByCategory(rows);
+  const showCategoryBands =
+    groupedRows.length > 1 || (groupedRows.length === 1 && groupedRows[0].category !== 'Other');
+
   const headerRow1H = 30;
   const headerRow2H = 26;
   const rowH = 32;
-  const tableRowsCount = Math.max(rows.length, 1);
-  const tableH = headerRow1H + headerRow2H + tableRowsCount * rowH;
+  const catBandH = 24;
+  const bodyContentH =
+    rows.length === 0
+      ? rowH
+      : rows.length * rowH + (showCategoryBands ? groupedRows.length * catBandH : 0);
+  const tableH = headerRow1H + headerRow2H + bodyContentH;
 
   const summaryHeaderH = 34;
   const summaryRowH = 24;
@@ -367,7 +405,7 @@ export async function renderStockSheetPngBlob(options: {
     ctx.fillText(String(d), cx + dayColW / 2, tableY + headerRow1H + headerRow2H / 2);
   }
 
-  // Body rows
+  // Body rows (grouped cleanly by category tag)
   const bodyStartY = tableY + headerRow1H + headerRow2H;
   if (rows.length === 0) {
     ctx.fillStyle = '#6B7280';
@@ -375,53 +413,82 @@ export async function renderStockSheetPngBlob(options: {
     ctx.textAlign = 'left';
     ctx.fillText('No stock entries for this month.', tableX + 12, bodyStartY + rowH / 2);
   } else {
-    rows.forEach((row, idx) => {
-      const ry = bodyStartY + idx * rowH;
-      if (idx % 2 === 1) {
-        ctx.fillStyle = '#FAF8F5';
-        ctx.fillRect(tableX + 1, ry, tableW - 2, rowH);
+    let cursorY = bodyStartY;
+    let zebraIdx = 0;
+
+    groupedRows.forEach((group) => {
+      if (showCategoryBands) {
+        ctx.fillStyle = '#E2E8F0';
+        ctx.fillRect(tableX + 1, cursorY, tableW - 2, catBandH);
+        ctx.strokeStyle = '#475569';
+        ctx.lineWidth = 0.9;
+        ctx.beginPath();
+        ctx.moveTo(tableX, cursorY + catBandH);
+        ctx.lineTo(tableX + tableW, cursorY + catBandH);
+        ctx.stroke();
+
+        ctx.fillStyle = '#1E293B';
+        ctx.font = '700 11px Inter, system-ui, -apple-system, sans-serif';
+        ctx.textAlign = 'left';
+        ctx.fillText(
+          `${group.category.toUpperCase()} (${group.items.length})`,
+          tableX + 10,
+          cursorY + catBandH / 2
+        );
+        cursorY += catBandH;
       }
 
-      // Row ruled bottom border
-      ctx.strokeStyle = '#9CA3AF';
-      ctx.lineWidth = 0.75;
-      ctx.beginPath();
-      ctx.moveTo(tableX, ry + rowH);
-      ctx.lineTo(tableX + tableW, ry + rowH);
-      ctx.stroke();
-
-      ctx.fillStyle = '#111827';
-      ctx.font = '600 12px Inter, system-ui, -apple-system, sans-serif';
-      ctx.textAlign = 'left';
-      ctx.fillText(row.itemName.slice(0, 22), tableX + 10, ry + rowH / 2);
-
-      ctx.font = '500 12px Inter, system-ui, -apple-system, sans-serif';
-      ctx.fillText(
-        formatQuantityWithUnit(row.openingQuantity, row.unit).slice(0, 14),
-        xQty + 10,
-        ry + rowH / 2
-      );
-
-      ctx.textAlign = 'center';
-      ctx.fillText(formatReceiptDate(row.receivedDate), xDate + dateColW / 2, ry + rowH / 2);
-
-      for (let d = 1; d <= daysInMonth; d++) {
-        const display = getDayCellDisplay(row, d);
-        if (display) {
-          const cx = xDaysStart + (d - 1) * dayColW;
-          const isUsed = display !== '-';
-          if (isUsed) {
-            ctx.fillStyle = '#FFE4E6';
-            ctx.fillRect(cx + 2, ry + 2, dayColW - 4, rowH - 4);
-            ctx.strokeStyle = '#FDA4AF';
-            ctx.lineWidth = 0.75;
-            ctx.strokeRect(cx + 2, ry + 2, dayColW - 4, rowH - 4);
-          }
-          ctx.fillStyle = isUsed ? '#9F1215' : '#6B7280';
-          ctx.font = isUsed ? '700 12px Inter, sans-serif' : '500 12px Inter, sans-serif';
-          ctx.fillText(display, cx + dayColW / 2, ry + rowH / 2);
+      group.items.forEach((row) => {
+        const ry = cursorY;
+        if (zebraIdx % 2 === 1) {
+          ctx.fillStyle = '#FAF8F5';
+          ctx.fillRect(tableX + 1, ry, tableW - 2, rowH);
         }
-      }
+        zebraIdx += 1;
+
+        // Row ruled bottom border
+        ctx.strokeStyle = '#9CA3AF';
+        ctx.lineWidth = 0.75;
+        ctx.beginPath();
+        ctx.moveTo(tableX, ry + rowH);
+        ctx.lineTo(tableX + tableW, ry + rowH);
+        ctx.stroke();
+
+        ctx.fillStyle = '#111827';
+        ctx.font = '600 12px Inter, system-ui, -apple-system, sans-serif';
+        ctx.textAlign = 'left';
+        ctx.fillText(row.itemName.slice(0, 22), tableX + 10, ry + rowH / 2);
+
+        ctx.font = '500 12px Inter, system-ui, -apple-system, sans-serif';
+        ctx.fillText(
+          formatQuantityWithUnit(row.openingQuantity, row.unit).slice(0, 14),
+          xQty + 10,
+          ry + rowH / 2
+        );
+
+        ctx.textAlign = 'center';
+        ctx.fillText(formatReceiptDate(row.receivedDate), xDate + dateColW / 2, ry + rowH / 2);
+
+        for (let d = 1; d <= daysInMonth; d++) {
+          const display = getDayCellDisplay(row, d);
+          if (display) {
+            const cx = xDaysStart + (d - 1) * dayColW;
+            const isUsed = display !== '-';
+            if (isUsed) {
+              ctx.fillStyle = '#FFE4E6';
+              ctx.fillRect(cx + 2, ry + 2, dayColW - 4, rowH - 4);
+              ctx.strokeStyle = '#FDA4AF';
+              ctx.lineWidth = 0.75;
+              ctx.strokeRect(cx + 2, ry + 2, dayColW - 4, rowH - 4);
+            }
+            ctx.fillStyle = isUsed ? '#9F1215' : '#6B7280';
+            ctx.font = isUsed ? '700 12px Inter, sans-serif' : '500 12px Inter, sans-serif';
+            ctx.fillText(display, cx + dayColW / 2, ry + rowH / 2);
+          }
+        }
+
+        cursorY += rowH;
+      });
     });
   }
 
@@ -494,16 +561,20 @@ export async function shareStockSheet(options: {
   const { monthKey, rows, restaurantName } = options;
   const monthLabel = formatMonthLabel(monthKey);
 
-  const summaryLines = rows.map((row) => {
-    const { totalUsed, balance } = calculateRowUsageAndBalance(row);
-    return `• ${row.itemName} (${formatReceiptDate(row.receivedDate)}): ${formatQuantityWithUnit(
-      row.openingQuantity,
-      row.unit
-    )} − Used ${formatQuantityWithUnit(totalUsed, row.unit)} = Balance ${formatQuantityWithUnit(
-      balance,
-      row.unit
-    )}`;
-  });
+  const groupedSummary = groupItemsByCategory(rows);
+  const summaryLines = groupedSummary.flatMap((group) => [
+    `\n[${group.category}]`,
+    ...group.items.map((row) => {
+      const { totalUsed, balance } = calculateRowUsageAndBalance(row);
+      return `• ${row.itemName} (${formatReceiptDate(row.receivedDate)}): ${formatQuantityWithUnit(
+        row.openingQuantity,
+        row.unit
+      )} − Used ${formatQuantityWithUnit(totalUsed, row.unit)} = Balance ${formatQuantityWithUnit(
+        balance,
+        row.unit
+      )}`;
+    }),
+  ]);
 
   const text = `${restaurantName} — Stock Sheet (${monthLabel})\n${summaryLines.join('\n')}`;
   const blob = await renderStockSheetPngBlob(options);
