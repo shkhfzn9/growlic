@@ -137,6 +137,35 @@ export function roundQty(val: number): number {
   return Math.round((val + Number.EPSILON) * 1000) / 1000;
 }
 
+export function roundCurrency(val: number): number {
+  return Math.round((val + Number.EPSILON) * 100) / 100;
+}
+
+export function roundUnitPrice(val: number): number {
+  return Math.round((val + Number.EPSILON) * 10000) / 10000;
+}
+
+export function formatCurrency(amount: number): string {
+  const clean = roundCurrency(amount);
+  const formatted = clean.toLocaleString('en-IN', {
+    minimumFractionDigits: Number.isInteger(clean) ? 0 : 2,
+    maximumFractionDigits: 2,
+  });
+  return `₹${formatted}`;
+}
+
+export function formatUnitRate(unitPrice: number, unit?: string): string {
+  const cleanRate = roundCurrency(unitPrice) === roundUnitPrice(unitPrice)
+    ? roundCurrency(unitPrice)
+    : roundUnitPrice(unitPrice);
+  const formatted = cleanRate.toLocaleString('en-IN', {
+    minimumFractionDigits: Number.isInteger(cleanRate) ? 0 : 2,
+    maximumFractionDigits: 4,
+  });
+  const cleanUnit = (unit || '').trim() || 'unit';
+  return `₹${formatted}/${cleanUnit}`;
+}
+
 export function getDaysInMonth(monthKey: string): number {
   const [yearStr, monthStr] = monthKey.split('-');
   const year = Number(yearStr);
@@ -321,8 +350,14 @@ export function buildCarryOverPayloads(
   category: StockCategory;
   openingQuantity: number;
   unit: string;
+  unitPrice: number | null;
   receivedDate: string;
-  deliveries: Array<{ quantity: number; receivedDate: string }>;
+  deliveries: Array<{
+    quantity: number;
+    receivedDate: string;
+    unitPrice?: number | null;
+    totalCost?: number | null;
+  }>;
   dailyUsage: Record<string, number>;
   lowStockThreshold: number | null;
   carriedFromRowId: string;
@@ -335,8 +370,14 @@ export function buildCarryOverPayloads(
     category: StockCategory;
     openingQuantity: number;
     unit: string;
+    unitPrice: number | null;
     receivedDate: string;
-    deliveries: Array<{ quantity: number; receivedDate: string }>;
+    deliveries: Array<{
+      quantity: number;
+      receivedDate: string;
+      unitPrice?: number | null;
+      totalCost?: number | null;
+    }>;
     dailyUsage: Record<string, number>;
     lowStockThreshold: number | null;
     carriedFromRowId: string;
@@ -348,6 +389,10 @@ export function buildCarryOverPayloads(
     const { balance } = calculateRowUsageAndBalance(prev);
     if (balance <= 0) return;
 
+    const unitPrice =
+      prev.unitPrice !== undefined && prev.unitPrice !== null ? Number(prev.unitPrice) : null;
+    const carriedCost = unitPrice !== null ? roundCurrency(balance * unitPrice) : null;
+
     payloads.push({
       restaurantId: prev.restaurantId,
       monthKey: targetMonthKey,
@@ -355,8 +400,16 @@ export function buildCarryOverPayloads(
       category: normalizeStockCategory(prev.category),
       openingQuantity: balance,
       unit: prev.unit,
+      unitPrice,
       receivedDate: prev.receivedDate, // Preserve receipt date
-      deliveries: [{ quantity: balance, receivedDate: prev.receivedDate }],
+      deliveries: [
+        {
+          quantity: balance,
+          receivedDate: prev.receivedDate,
+          unitPrice,
+          totalCost: carriedCost,
+        },
+      ],
       dailyUsage: {},
       lowStockThreshold: prev.lowStockThreshold ?? null,
       carriedFromRowId: prev._id,
@@ -438,12 +491,16 @@ export function computeItemHealthSummaries(
   for (const [key, group] of grouped.entries()) {
     let totalReceived = 0;
     let totalUsed = 0;
+    let pricedQty = 0;
+    let pricedCostSum = 0;
     let earliestActiveStart = '';
     const deliveryLog: Array<{
       key: string;
       receivedDate: string;
       formattedDate: string;
       quantity: number;
+      unitPrice: number | null;
+      totalCost: number | null;
     }> = [];
 
     const batches = group.rows.map((row) => {
@@ -451,21 +508,55 @@ export function computeItemHealthSummaries(
       totalReceived += row.openingQuantity;
       totalUsed += rowUsed;
 
+      const rowFallbackPrice =
+        row.unitPrice !== undefined && row.unitPrice !== null ? Number(row.unitPrice) : null;
       const rowDeliveries =
         row.deliveries && row.deliveries.length > 0
           ? row.deliveries
-          : [{ quantity: row.openingQuantity, receivedDate: row.receivedDate }];
+          : [
+              {
+                quantity: row.openingQuantity,
+                receivedDate: row.receivedDate,
+                unitPrice: rowFallbackPrice,
+                totalCost:
+                  rowFallbackPrice !== null
+                    ? roundCurrency(row.openingQuantity * rowFallbackPrice)
+                    : null,
+              },
+            ];
 
       rowDeliveries.forEach((d, dIdx) => {
         const clampedStart = d.receivedDate < monthStart ? monthStart : d.receivedDate;
         if (!earliestActiveStart || clampedStart < earliestActiveStart) {
           earliestActiveStart = clampedStart;
         }
+        const qty = roundQty(d.quantity);
+        let dUnitPrice =
+          d.unitPrice !== undefined && d.unitPrice !== null ? Number(d.unitPrice) : null;
+        let dTotalCost =
+          d.totalCost !== undefined && d.totalCost !== null ? Number(d.totalCost) : null;
+
+        if (dUnitPrice === null && dTotalCost !== null && qty > 0) {
+          dUnitPrice = roundUnitPrice(dTotalCost / qty);
+        } else if (dTotalCost === null && dUnitPrice !== null) {
+          dTotalCost = roundCurrency(qty * dUnitPrice);
+        } else if (dUnitPrice === null && dTotalCost === null && rowFallbackPrice !== null) {
+          dUnitPrice = rowFallbackPrice;
+          dTotalCost = roundCurrency(qty * rowFallbackPrice);
+        }
+
+        if (dTotalCost !== null && qty > 0) {
+          pricedQty += qty;
+          pricedCostSum += dTotalCost;
+        }
+
         deliveryLog.push({
           key: `${row._id}-${dIdx}`,
           receivedDate: d.receivedDate,
           formattedDate: formatReceiptDate(d.receivedDate),
-          quantity: roundQty(d.quantity),
+          quantity: qty,
+          unitPrice: dUnitPrice,
+          totalCost: dTotalCost,
         });
       });
 
@@ -482,6 +573,19 @@ export function computeItemHealthSummaries(
     totalReceived = roundQty(totalReceived);
     totalUsed = roundQty(totalUsed);
     const totalBalance = roundQty(Math.max(0, totalReceived - totalUsed));
+
+    const effectiveUnitPrice =
+      pricedQty > 0 ? roundUnitPrice(pricedCostSum / pricedQty) : null;
+    const totalStockCost =
+      effectiveUnitPrice !== null ? roundCurrency(totalReceived * effectiveUnitPrice) : null;
+    const totalUsedCost =
+      effectiveUnitPrice !== null ? roundCurrency(totalUsed * effectiveUnitPrice) : null;
+    const remainingStockValue =
+      effectiveUnitPrice !== null ? roundCurrency(totalBalance * effectiveUnitPrice) : null;
+    const alertThresholdValue =
+      effectiveUnitPrice !== null && group.lowStockThreshold !== null
+        ? roundCurrency(group.lowStockThreshold * effectiveUnitPrice)
+        : null;
 
     let avgDailyUsage = 0;
     if (totalUsed > 0 && earliestActiveStart && effectiveEnd >= earliestActiveStart) {
@@ -526,6 +630,11 @@ export function computeItemHealthSummaries(
       lowStockThreshold: group.lowStockThreshold,
       status,
       batches,
+      unitPrice: effectiveUnitPrice,
+      totalStockCost,
+      totalUsedCost,
+      remainingStockValue,
+      alertThresholdValue,
       deliveryLog,
     });
   }

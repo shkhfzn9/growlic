@@ -3,6 +3,8 @@ import mongoose, { Schema, Document, Model } from 'mongoose';
 export interface IStockDeliveryLogEntry {
   quantity: number;
   receivedDate: string;
+  unitPrice?: number | null;
+  totalCost?: number | null;
   createdAt?: Date;
 }
 
@@ -13,6 +15,7 @@ export interface IStockSheetRowDocument extends Document {
   category: string;
   openingQuantity: number;
   unit: string;
+  unitPrice?: number | null;
   receivedDate: string;
   deliveries: IStockDeliveryLogEntry[];
   dailyUsage: Map<string, number>;
@@ -27,6 +30,8 @@ const StockDeliveryLogSchema = new Schema<IStockDeliveryLogEntry>(
   {
     quantity: { type: Number, required: true, min: 0 },
     receivedDate: { type: String, required: true },
+    unitPrice: { type: Number, default: null },
+    totalCost: { type: Number, default: null },
     createdAt: { type: Date, default: Date.now },
   },
   { _id: false }
@@ -40,6 +45,7 @@ const StockSheetRowSchema: Schema = new Schema<IStockSheetRowDocument>(
     category: { type: String, default: 'Other' },
     openingQuantity: { type: Number, required: true, min: 0 },
     unit: { type: String, default: '' },
+    unitPrice: { type: Number, default: null },
     receivedDate: { type: String, required: true },
     deliveries: { type: [StockDeliveryLogSchema], default: [] },
     dailyUsage: {
@@ -62,7 +68,8 @@ if (
   existingModel &&
   (!existingModel.schema.path('lowStockThreshold') ||
     !existingModel.schema.path('deliveries') ||
-    !existingModel.schema.path('category'))
+    !existingModel.schema.path('category') ||
+    !existingModel.schema.path('unitPrice'))
 ) {
   delete mongoose.models.StockSheetRow;
 }

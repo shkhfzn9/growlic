@@ -15,17 +15,25 @@ export function normalizeStockSheetRow(doc: any): IStockSheetRow {
   }
 
   const openingQuantity = Number(plain.openingQuantity);
+  const rowUnitPrice =
+    plain.unitPrice !== undefined && plain.unitPrice !== null ? Number(plain.unitPrice) : null;
   const deliveries: StockDeliveryLogEntry[] =
     Array.isArray(plain.deliveries) && plain.deliveries.length > 0
       ? plain.deliveries.map((d: any) => ({
           quantity: Number(d.quantity),
           receivedDate: d.receivedDate,
+          unitPrice:
+            d.unitPrice !== undefined && d.unitPrice !== null ? Number(d.unitPrice) : null,
+          totalCost:
+            d.totalCost !== undefined && d.totalCost !== null ? Number(d.totalCost) : null,
           createdAt: d.createdAt ? new Date(d.createdAt).toISOString() : undefined,
         }))
       : [
           {
             quantity: openingQuantity,
             receivedDate: plain.receivedDate,
+            unitPrice: rowUnitPrice,
+            totalCost: rowUnitPrice !== null ? Math.round(openingQuantity * rowUnitPrice * 100) / 100 : null,
           },
         ];
 
@@ -37,6 +45,7 @@ export function normalizeStockSheetRow(doc: any): IStockSheetRow {
     category: normalizeStockCategory(plain.category),
     openingQuantity,
     unit: plain.unit || '',
+    unitPrice: rowUnitPrice,
     receivedDate: plain.receivedDate,
     deliveries,
     dailyUsage: dailyUsageObj,
@@ -118,6 +127,7 @@ export async function createRow(data: {
   category?: StockCategory;
   openingQuantity: number;
   unit: string;
+  unitPrice?: number | null;
   receivedDate: string;
   deliveries?: StockDeliveryLogEntry[];
   dailyUsage?: Record<string, number>;
@@ -133,6 +143,8 @@ export async function createRow(data: {
       : await StockSheetRow.countDocuments({ restaurantId: cleanRestId, monthKey: data.monthKey });
 
   const qty = Number(data.openingQuantity);
+  const unitPrice =
+    data.unitPrice !== undefined && data.unitPrice !== null ? Number(data.unitPrice) : null;
   const doc = await StockSheetRow.create({
     restaurantId: cleanRestId,
     monthKey: data.monthKey,
@@ -140,15 +152,25 @@ export async function createRow(data: {
     category: normalizeStockCategory(data.category),
     openingQuantity: qty,
     unit: (data.unit || '').trim(),
+    unitPrice,
     receivedDate: data.receivedDate,
     deliveries:
       data.deliveries && data.deliveries.length > 0
         ? data.deliveries.map((d) => ({
             quantity: Number(d.quantity),
             receivedDate: d.receivedDate,
+            unitPrice: d.unitPrice ?? null,
+            totalCost: d.totalCost ?? null,
             createdAt: d.createdAt ? new Date(d.createdAt) : new Date(),
           }))
-        : [{ quantity: qty, receivedDate: data.receivedDate }],
+        : [
+            {
+              quantity: qty,
+              receivedDate: data.receivedDate,
+              unitPrice,
+              totalCost: unitPrice !== null ? Math.round(qty * unitPrice * 100) / 100 : null,
+            },
+          ],
     dailyUsage: data.dailyUsage || {},
     lowStockThreshold: data.lowStockThreshold ?? null,
     carriedFromRowId: data.carriedFromRowId || null,
@@ -166,6 +188,7 @@ export async function appendDeliveryToRow(
     deliveries: StockDeliveryLogEntry[];
     lowStockThreshold?: number | null;
     category?: StockCategory;
+    unitPrice?: number | null;
   }
 ): Promise<IStockSheetRow | null> {
   await dbConnect();
@@ -180,6 +203,9 @@ export async function appendDeliveryToRow(
   }
   if (payload.category && payload.category !== 'Other') {
     updateFields.category = payload.category;
+  }
+  if (payload.unitPrice !== undefined) {
+    updateFields.unitPrice = payload.unitPrice;
   }
   const doc = await StockSheetRow.findOneAndUpdate(
     { _id: rowId, restaurantId: sanitizeTenantId(restaurantId) },
@@ -197,6 +223,7 @@ export async function insertManyRows(
     category?: StockCategory;
     openingQuantity: number;
     unit: string;
+    unitPrice?: number | null;
     receivedDate: string;
     deliveries?: StockDeliveryLogEntry[];
     dailyUsage: Record<string, number>;
@@ -355,6 +382,7 @@ export async function updateRowDetails(
     category: StockCategory;
     openingQuantity: number;
     unit: string;
+    unitPrice?: number | null;
     receivedDate: string;
     deliveries: StockDeliveryLogEntry[];
     lowStockThreshold: number | null;
@@ -362,19 +390,21 @@ export async function updateRowDetails(
 ): Promise<IStockSheetRow | null> {
   await dbConnect();
   if (!rowId || !/^[0-9a-fA-F]{24}$/.test(rowId)) return null;
+  const updateDoc: Record<string, unknown> = {
+    itemName: payload.itemName.trim(),
+    category: normalizeStockCategory(payload.category),
+    openingQuantity: payload.openingQuantity,
+    unit: (payload.unit || '').trim(),
+    receivedDate: payload.receivedDate,
+    deliveries: payload.deliveries,
+    lowStockThreshold: payload.lowStockThreshold,
+  };
+  if (payload.unitPrice !== undefined) {
+    updateDoc.unitPrice = payload.unitPrice;
+  }
   const doc = await StockSheetRow.findOneAndUpdate(
     { _id: rowId, restaurantId: sanitizeTenantId(restaurantId) },
-    {
-      $set: {
-        itemName: payload.itemName.trim(),
-        category: normalizeStockCategory(payload.category),
-        openingQuantity: payload.openingQuantity,
-        unit: (payload.unit || '').trim(),
-        receivedDate: payload.receivedDate,
-        deliveries: payload.deliveries,
-        lowStockThreshold: payload.lowStockThreshold,
-      },
-    },
+    { $set: updateDoc },
     { returnDocument: 'after' }
   ).lean();
   return doc ? normalizeStockSheetRow(doc) : null;

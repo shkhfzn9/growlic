@@ -1,11 +1,15 @@
 import { IStockSheetRow } from './types';
 import {
   calculateRowUsageAndBalance,
+  computeItemHealthSummaries,
+  formatCurrency,
   formatMonthLabel,
   formatQuantityWithUnit,
   formatReceiptDate,
+  formatUnitRate,
   getDayCellDisplay,
   groupItemsByCategory,
+  roundCurrency,
 } from './helpers';
 
 function escapeXml(value: string): string {
@@ -95,6 +99,10 @@ export function downloadStockSheetExcel(options: {
     })
     .join('');
 
+  let grandAddedValue = 0;
+  let grandLeftValue = 0;
+  let hasAnyPriced = false;
+
   const summaryRowsXml = groupedRows
     .flatMap((group) =>
       group.items.map((row) => {
@@ -103,6 +111,17 @@ export function downloadStockSheetExcel(options: {
         const usedText = formatQuantityWithUnit(totalUsed, row.unit);
         const balanceText = formatQuantityWithUnit(balance, row.unit);
         const dateText = formatReceiptDate(row.receivedDate);
+        const rate =
+          row.unitPrice !== undefined && row.unitPrice !== null ? Number(row.unitPrice) : null;
+        const leftAmount = rate !== null ? roundCurrency(balance * rate) : null;
+        const addedAmount = rate !== null ? roundCurrency(row.openingQuantity * rate) : null;
+        if (leftAmount !== null && addedAmount !== null) {
+          hasAnyPriced = true;
+          grandAddedValue += addedAmount;
+          grandLeftValue += leftAmount;
+        }
+        const rateText = rate !== null ? ` (${formatUnitRate(rate, row.unit)})` : '';
+        const leftAmountText = leftAmount !== null ? ` (${formatCurrency(leftAmount)})` : '';
         const deliveryLogText =
           row.deliveries && row.deliveries.length > 1
             ? ` | Log: ${row.deliveries
@@ -113,13 +132,22 @@ export function downloadStockSheetExcel(options: {
     <Row ss:Height="20">
       <Cell ss:StyleID="SummaryCell"><Data ss:Type="String">[${escapeXml(group.category)}] ${escapeXml(row.itemName)}</Data></Cell>
       <Cell ss:StyleID="SummaryCell"><Data ss:Type="String">${escapeXml(dateText)}</Data></Cell>
-      <Cell ss:StyleID="SummaryCell"><Data ss:Type="String">${escapeXml(receivedText)}${escapeXml(deliveryLogText)}</Data></Cell>
+      <Cell ss:StyleID="SummaryCell"><Data ss:Type="String">${escapeXml(receivedText)}${escapeXml(rateText)}${escapeXml(deliveryLogText)}</Data></Cell>
       <Cell ss:MergeAcross="2" ss:StyleID="SummaryCell"><Data ss:Type="String">Used: ${escapeXml(usedText)}</Data></Cell>
-      <Cell ss:MergeAcross="2" ss:StyleID="SummaryBold"><Data ss:Type="String">Balance: ${escapeXml(balanceText)}</Data></Cell>
+      <Cell ss:MergeAcross="2" ss:StyleID="SummaryBold"><Data ss:Type="String">Balance: ${escapeXml(balanceText)}${escapeXml(leftAmountText)}</Data></Cell>
     </Row>`;
       })
     )
     .join('');
+
+  const grandTotalRowXml = hasAnyPriced
+    ? `
+    <Row ss:Height="22">
+      <Cell ss:MergeAcross="2" ss:StyleID="SummaryBold"><Data ss:Type="String">GRAND TOTAL INVENTORY VALUE</Data></Cell>
+      <Cell ss:MergeAcross="2" ss:StyleID="SummaryCell"><Data ss:Type="String">Added: ${escapeXml(formatCurrency(grandAddedValue))}</Data></Cell>
+      <Cell ss:MergeAcross="2" ss:StyleID="SummaryBold"><Data ss:Type="String">Amount Left: ${escapeXml(formatCurrency(grandLeftValue))}</Data></Cell>
+    </Row>`
+    : '';
 
   const xml = `<?xml version="1.0"?>
 <?mso-application progid="Excel.Sheet"?>
@@ -264,6 +292,7 @@ export function downloadStockSheetExcel(options: {
     <Cell ss:MergeAcross="8" ss:StyleID="SummaryTitle"><Data ss:Type="String">Balance Summary</Data></Cell>
    </Row>
    ${summaryRowsXml}
+   ${grandTotalRowXml}
   </Table>
  </Worksheet>
 </Workbook>`;
@@ -313,9 +342,14 @@ export async function renderStockSheetPngBlob(options: {
       : rows.length * rowH + (showCategoryBands ? groupedRows.length * catBandH : 0);
   const tableH = headerRow1H + headerRow2H + bodyContentH;
 
+  const itemSummaries = computeItemHealthSummaries(rows, monthKey);
+  const hasPricedSummary = itemSummaries.some((s) => s.remainingStockValue !== null);
   const summaryHeaderH = 34;
   const summaryRowH = 24;
-  const summaryBlockH = rows.length > 0 ? 22 + summaryHeaderH + rows.length * summaryRowH + 8 : 0;
+  const summaryBlockH =
+    rows.length > 0
+      ? 22 + summaryHeaderH + (rows.length + (hasPricedSummary ? 1 : 0)) * summaryRowH + 8
+      : 0;
 
   const totalW = padding * 2 + tableW;
   const totalH = padding * 2 + titleHeight + tableH + summaryBlockH;
@@ -503,6 +537,11 @@ export async function renderStockSheetPngBlob(options: {
     rows.forEach((row, idx) => {
       const sy = sumY + summaryHeaderH + idx * summaryRowH;
       const { totalUsed, balance } = calculateRowUsageAndBalance(row);
+      const rate =
+        row.unitPrice !== undefined && row.unitPrice !== null ? Number(row.unitPrice) : null;
+      const leftVal = rate !== null ? roundCurrency(balance * rate) : null;
+      const rateSuffix = rate !== null ? ` @ ${formatUnitRate(rate, row.unit)}` : '';
+      const valSuffix = leftVal !== null ? ` (${formatCurrency(leftVal)})` : '';
       const logSuffix =
         row.deliveries && row.deliveries.length > 1
           ? `  [${row.deliveries.map((d) => `${formatReceiptDate(d.receivedDate)}: +${d.quantity}`).join(', ')}]`
@@ -510,15 +549,25 @@ export async function renderStockSheetPngBlob(options: {
       const line = `${row.itemName} (${formatReceiptDate(row.receivedDate)}): Received ${formatQuantityWithUnit(
         row.openingQuantity,
         row.unit
-      )}  |  Used ${formatQuantityWithUnit(totalUsed, row.unit)}  |  Balance: ${formatQuantityWithUnit(
+      )}${rateSuffix}  |  Used ${formatQuantityWithUnit(totalUsed, row.unit)}  |  Balance: ${formatQuantityWithUnit(
         balance,
         row.unit
-      )}${logSuffix}`;
+      )}${valSuffix}${logSuffix}`;
 
       ctx.fillStyle = '#374151';
       ctx.font = '500 11px Inter, system-ui, -apple-system, sans-serif';
       ctx.fillText(line, tableX + 4, sy + summaryRowH / 2);
     });
+
+    if (hasPricedSummary) {
+      const totalLeft = roundCurrency(
+        itemSummaries.reduce((acc, s) => acc + (s.remainingStockValue ?? 0), 0)
+      );
+      const gy = sumY + summaryHeaderH + rows.length * summaryRowH;
+      ctx.fillStyle = '#111827';
+      ctx.font = '700 12px Inter, system-ui, -apple-system, sans-serif';
+      ctx.fillText(`Grand Total Left in Inventory: ${formatCurrency(totalLeft)}`, tableX + 4, gy + summaryRowH / 2);
+    }
   }
 
   return new Promise((resolve, reject) => {
@@ -562,19 +611,32 @@ export async function shareStockSheet(options: {
   const monthLabel = formatMonthLabel(monthKey);
 
   const groupedSummary = groupItemsByCategory(rows);
+  let shareGrandLeft = 0;
+  let shareHasPriced = false;
   const summaryLines = groupedSummary.flatMap((group) => [
     `\n[${group.category}]`,
     ...group.items.map((row) => {
       const { totalUsed, balance } = calculateRowUsageAndBalance(row);
+      const rate =
+        row.unitPrice !== undefined && row.unitPrice !== null ? Number(row.unitPrice) : null;
+      const leftVal = rate !== null ? roundCurrency(balance * rate) : null;
+      if (leftVal !== null) {
+        shareHasPriced = true;
+        shareGrandLeft += leftVal;
+      }
+      const valSuffix = leftVal !== null ? ` (${formatCurrency(leftVal)})` : '';
       return `• ${row.itemName} (${formatReceiptDate(row.receivedDate)}): ${formatQuantityWithUnit(
         row.openingQuantity,
         row.unit
       )} − Used ${formatQuantityWithUnit(totalUsed, row.unit)} = Balance ${formatQuantityWithUnit(
         balance,
         row.unit
-      )}`;
+      )}${valSuffix}`;
     }),
   ]);
+  if (shareHasPriced) {
+    summaryLines.push(`\nGrand Total Left in Inventory: ${formatCurrency(shareGrandLeft)}`);
+  }
 
   const text = `${restaurantName} — Stock Sheet (${monthLabel})\n${summaryLines.join('\n')}`;
   const blob = await renderStockSheetPngBlob(options);

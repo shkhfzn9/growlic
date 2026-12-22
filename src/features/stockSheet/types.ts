@@ -17,6 +17,8 @@ export type StockCategory = string;
 export interface StockDeliveryLogEntry {
   quantity: number;
   receivedDate: string; // YYYY-MM-DD
+  unitPrice?: number | null; // Optional price per 1 selected unit
+  totalCost?: number | null; // quantity * unitPrice for this delivery
   createdAt?: string;
 }
 
@@ -28,6 +30,7 @@ export interface IStockSheetRow {
   category?: StockCategory;
   openingQuantity: number;
   unit: string;
+  unitPrice?: number | null; // Weighted/effective price per 1 unit
   receivedDate: string; // YYYY-MM-DD (latest or initial delivery receipt date)
   deliveries?: StockDeliveryLogEntry[];
   dailyUsage: Record<string, number>; // key: day number string "1".."31", value: >= 0 (0 renders as "-")
@@ -61,11 +64,18 @@ export interface ItemStockHealthSummary {
   lowStockThreshold: number | null;
   status: 'out' | 'low' | 'healthy';
   batches: StockBatchBreakdown[];
+  unitPrice: number | null;
+  totalStockCost: number | null;
+  totalUsedCost: number | null;
+  remainingStockValue: number | null;
+  alertThresholdValue: number | null;
   deliveryLog: Array<{
     key: string;
     receivedDate: string;
     formattedDate: string;
     quantity: number;
+    unitPrice: number | null;
+    totalCost: number | null;
   }>;
 }
 
@@ -75,6 +85,7 @@ export interface AddDeliveryRowInput {
   category?: StockCategory;
   openingQuantity: number;
   unit: string;
+  unitPrice?: number | null;
   receivedDate: string; // YYYY-MM-DD
   lowStockThreshold?: number | null;
 }
@@ -99,6 +110,7 @@ export interface UpdateStockRowInput {
   category: StockCategory;
   openingQuantity: number;
   unit: string;
+  unitPrice?: number | null;
   receivedDate: string; // YYYY-MM-DD
   lowStockThreshold?: number | null;
 }

@@ -13,7 +13,9 @@ import {
   calculateRowUsageAndBalance,
   buildCarryOverPayloads,
   normalizeStockCategory,
+  roundCurrency,
   roundQty,
+  roundUnitPrice,
 } from './helpers';
 import { ValidationError, NotFoundError } from '@/shared/errors';
 
@@ -122,6 +124,15 @@ export async function addDeliveryRow(
   const cleanUnit = (input.unit || '').trim();
   const cleanQty = roundQty(openingQuantity);
   const cleanCategory = normalizeStockCategory(input.category);
+  const rawPrice =
+    input.unitPrice !== undefined && input.unitPrice !== null && !Number.isNaN(Number(input.unitPrice))
+      ? Number(input.unitPrice)
+      : null;
+  if (rawPrice !== null && rawPrice < 0) {
+    throw new ValidationError('Price cannot be negative');
+  }
+  const cleanUnitPrice = rawPrice !== null ? roundUnitPrice(rawPrice) : null;
+  const deliveryCost = cleanUnitPrice !== null ? roundCurrency(cleanQty * cleanUnitPrice) : null;
   const cleanThreshold =
     input.lowStockThreshold !== undefined &&
     input.lowStockThreshold !== null &&
@@ -140,16 +151,43 @@ export async function addDeliveryRow(
     const existingDeliveries =
       existing.deliveries && existing.deliveries.length > 0
         ? existing.deliveries
-        : [{ quantity: existing.openingQuantity, receivedDate: existing.receivedDate }];
+        : [
+            {
+              quantity: existing.openingQuantity,
+              receivedDate: existing.receivedDate,
+              unitPrice: existing.unitPrice ?? null,
+              totalCost:
+                existing.unitPrice !== undefined && existing.unitPrice !== null
+                  ? roundCurrency(existing.openingQuantity * existing.unitPrice)
+                  : null,
+            },
+          ];
 
     const updatedDeliveries = [
       ...existingDeliveries,
       {
         quantity: cleanQty,
         receivedDate: input.receivedDate,
+        unitPrice: cleanUnitPrice,
+        totalCost: deliveryCost,
         createdAt: new Date().toISOString(),
       },
     ];
+
+    // Compute weighted average unit price across priced deliveries
+    let pricedQty = 0;
+    let pricedCost = 0;
+    for (const d of updatedDeliveries) {
+      const q = Number(d.quantity);
+      const rate = d.unitPrice ?? existing.unitPrice ?? null;
+      const cost = d.totalCost ?? (rate !== null ? roundCurrency(q * rate) : null);
+      if (cost !== null && q > 0) {
+        pricedQty += q;
+        pricedCost += cost;
+      }
+    }
+    const mergedUnitPrice =
+      pricedQty > 0 ? roundUnitPrice(pricedCost / pricedQty) : existing.unitPrice ?? null;
 
     const latestDate =
       input.receivedDate >= existing.receivedDate ? input.receivedDate : existing.receivedDate;
@@ -160,6 +198,7 @@ export async function addDeliveryRow(
       deliveries: updatedDeliveries,
       lowStockThreshold: cleanThreshold,
       category: input.category ? cleanCategory : undefined,
+      unitPrice: mergedUnitPrice,
     });
 
     if (!merged) {
@@ -175,11 +214,14 @@ export async function addDeliveryRow(
     category: cleanCategory,
     openingQuantity: cleanQty,
     unit: cleanUnit,
+    unitPrice: cleanUnitPrice,
     receivedDate: input.receivedDate,
     deliveries: [
       {
         quantity: cleanQty,
         receivedDate: input.receivedDate,
+        unitPrice: cleanUnitPrice,
+        totalCost: deliveryCost,
         createdAt: new Date().toISOString(),
       },
     ],
@@ -429,27 +471,76 @@ export async function updateStockRowDetails(
       ? roundQty(Math.max(0, Number(input.lowStockThreshold)))
       : null;
 
-  // Keep Stock-In Log quantities synchronized with openingQuantity
+  let nextUnitPrice =
+    existing.unitPrice !== undefined && existing.unitPrice !== null ? Number(existing.unitPrice) : null;
+  if (input.unitPrice !== undefined) {
+    if (input.unitPrice === null) {
+      nextUnitPrice = null;
+    } else {
+      const numPrice = Number(input.unitPrice);
+      if (Number.isNaN(numPrice) || numPrice < 0) {
+        throw new ValidationError('Price cannot be negative');
+      }
+      nextUnitPrice = roundUnitPrice(numPrice);
+    }
+  }
+
+  // Keep Stock-In Log quantities & unit prices synchronized with openingQuantity
   const existingDeliveries =
     existing.deliveries && existing.deliveries.length > 0
       ? existing.deliveries.map((d) => ({ ...d }))
-      : [{ quantity: existing.openingQuantity, receivedDate: existing.receivedDate }];
+      : [
+          {
+            quantity: existing.openingQuantity,
+            receivedDate: existing.receivedDate,
+            unitPrice: existing.unitPrice ?? null,
+            totalCost:
+              existing.unitPrice !== undefined && existing.unitPrice !== null
+                ? roundCurrency(existing.openingQuantity * existing.unitPrice)
+                : null,
+          },
+        ];
 
   let nextDeliveries = existingDeliveries;
   if (existingDeliveries.length <= 1) {
-    nextDeliveries = [{ quantity: cleanQty, receivedDate: input.receivedDate }];
-  } else if (cleanQty !== roundQty(existing.openingQuantity)) {
-    const delta = roundQty(cleanQty - existing.openingQuantity);
-    const lastIdx = existingDeliveries.length - 1;
-    const adjustedLastQty = roundQty(existingDeliveries[lastIdx].quantity + delta);
-    if (adjustedLastQty > 0) {
-      nextDeliveries[lastIdx] = {
-        ...existingDeliveries[lastIdx],
-        quantity: adjustedLastQty,
+    nextDeliveries = [
+      {
+        quantity: cleanQty,
         receivedDate: input.receivedDate,
-      };
-    } else {
-      nextDeliveries = [{ quantity: cleanQty, receivedDate: input.receivedDate }];
+        unitPrice: nextUnitPrice,
+        totalCost: nextUnitPrice !== null ? roundCurrency(cleanQty * nextUnitPrice) : null,
+      },
+    ];
+  } else {
+    if (cleanQty !== roundQty(existing.openingQuantity)) {
+      const delta = roundQty(cleanQty - existing.openingQuantity);
+      const lastIdx = existingDeliveries.length - 1;
+      const adjustedLastQty = roundQty(existingDeliveries[lastIdx].quantity + delta);
+      if (adjustedLastQty > 0) {
+        const lastRate = nextUnitPrice ?? existingDeliveries[lastIdx].unitPrice ?? null;
+        nextDeliveries[lastIdx] = {
+          ...existingDeliveries[lastIdx],
+          quantity: adjustedLastQty,
+          receivedDate: input.receivedDate,
+          unitPrice: lastRate,
+          totalCost: lastRate !== null ? roundCurrency(adjustedLastQty * lastRate) : null,
+        };
+      } else {
+        nextDeliveries = [
+          {
+            quantity: cleanQty,
+            receivedDate: input.receivedDate,
+            unitPrice: nextUnitPrice,
+            totalCost: nextUnitPrice !== null ? roundCurrency(cleanQty * nextUnitPrice) : null,
+          },
+        ];
+      }
+    } else if (input.unitPrice !== undefined) {
+      nextDeliveries = existingDeliveries.map((d) => ({
+        ...d,
+        unitPrice: nextUnitPrice,
+        totalCost: nextUnitPrice !== null ? roundCurrency(d.quantity * nextUnitPrice) : null,
+      }));
     }
   }
 
@@ -458,6 +549,7 @@ export async function updateStockRowDetails(
     category: cleanCategory,
     openingQuantity: cleanQty,
     unit: cleanUnit,
+    unitPrice: nextUnitPrice,
     receivedDate: input.receivedDate,
     deliveries: nextDeliveries,
     lowStockThreshold: cleanThreshold,

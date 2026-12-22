@@ -309,4 +309,48 @@ describe('stockSheet service', () => {
     expect(updated.unit).toBe('portion');
     expect(updated.openingQuantity).toBe(12);
   });
+
+  it('stores optional per-unit price and computes weighted rate when restocking', async () => {
+    vi.mocked(stockRepo.findByItemInMonth).mockResolvedValue({
+      _id: 'row-p1',
+      restaurantId,
+      monthKey: '2026-12',
+      itemName: 'Oil',
+      category: 'Veg',
+      openingQuantity: 10,
+      unit: 'litre',
+      unitPrice: 120,
+      receivedDate: '2026-12-06',
+      deliveries: [{ quantity: 10, receivedDate: '2026-12-06', unitPrice: 120, totalCost: 1200 }],
+      dailyUsage: {},
+      sortOrder: 0,
+    });
+    vi.mocked(stockRepo.appendDeliveryToRow).mockImplementation(async (_r, _id, payload) => ({
+      _id: 'row-p1',
+      restaurantId,
+      monthKey: '2026-12',
+      itemName: 'Oil',
+      category: 'Veg',
+      openingQuantity: payload.newOpeningQuantity,
+      unit: 'litre',
+      unitPrice: payload.unitPrice,
+      receivedDate: payload.latestReceivedDate,
+      deliveries: payload.deliveries,
+      dailyUsage: {},
+      sortOrder: 0,
+    }));
+
+    const res = await addDeliveryRow(restaurantId, {
+      monthKey: '2026-12',
+      itemName: 'Oil',
+      openingQuantity: 10,
+      unit: 'litre',
+      unitPrice: 140,
+      receivedDate: '2026-12-15',
+    });
+
+    // (1200 + 1400) / 20 = 130
+    expect(res.unitPrice).toBe(130);
+    expect(res.openingQuantity).toBe(20);
+  });
 });

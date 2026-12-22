@@ -222,4 +222,41 @@ describe('stockSheet helpers', () => {
       getAllAvailableStockCategories([{ category: 'Frozen' }], ['Dairy', 'Veg'])
     ).toEqual(['Veg', 'Meat', 'Chicken', 'Sauces', 'Packaging', 'Spices', 'Dairy', 'Frozen']);
   });
+
+  it('calculates per-unit rate, remaining inventory value, and alert limit total dynamically', () => {
+    const pricedRow: IStockSheetRow = {
+      _id: 'row-price-1',
+      restaurantId: 'tokyo-momos',
+      monthKey: '2026-12',
+      itemName: 'Chicken',
+      category: 'Chicken',
+      openingQuantity: 15,
+      unit: 'kg',
+      unitPrice: 220,
+      receivedDate: '2026-12-06',
+      deliveries: [
+        { quantity: 10, receivedDate: '2026-12-06', unitPrice: 200, totalCost: 2000 },
+        { quantity: 5, receivedDate: '2026-12-10', unitPrice: 260, totalCost: 1300 },
+      ],
+      dailyUsage: { '6': 5 }, // used 5 -> 10 kg left
+      lowStockThreshold: 4,
+      sortOrder: 0,
+    };
+
+    const [summary] = computeItemHealthSummaries([pricedRow], '2026-12', '2026-12-18');
+    // Weighted avg rate: (2000 + 1300) / 15 = 220/kg
+    expect(summary.unitPrice).toBe(220);
+    expect(summary.totalStockCost).toBe(3300);
+    expect(summary.totalUsedCost).toBe(1100);
+    expect(summary.remainingStockValue).toBe(2200);
+    expect(summary.alertThresholdValue).toBe(880); // 4 * 220
+
+    // Updating alert threshold updates alertThresholdValue dynamically
+    const [updatedAlertSummary] = computeItemHealthSummaries(
+      [{ ...pricedRow, lowStockThreshold: 6 }],
+      '2026-12',
+      '2026-12-18'
+    );
+    expect(updatedAlertSummary.alertThresholdValue).toBe(1320); // 6 * 220
+  });
 });

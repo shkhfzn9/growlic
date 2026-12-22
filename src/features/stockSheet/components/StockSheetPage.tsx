@@ -6,6 +6,8 @@ import { RootState } from '@/redux/store';
 import {
   ChevronLeft,
   ChevronRight,
+  ChevronDown,
+  ChevronUp,
   Plus,
   Share2,
   FileSpreadsheet,
@@ -39,10 +41,12 @@ import { IStockSheetRow, StockCategory } from '../types';
 import {
   calculateRowUsageAndBalance,
   computeItemHealthSummaries,
+  formatCurrency,
   formatDateInputDDMMYYYY,
   formatMonthLabel,
   formatQuantityWithUnit,
   formatReceiptDate,
+  formatUnitRate,
   getAllAvailableStockCategories,
   getCurrentIstDateStr,
   getCurrentIstMonthKey,
@@ -55,7 +59,9 @@ import {
   inferStockCategoryFromName,
   normalizeStockCategory,
   parseDateMonthYearToIso,
+  roundCurrency,
   roundQty,
+  roundUnitPrice,
 } from '../helpers';
 import {
   downloadStockSheetExcel,
@@ -201,6 +207,9 @@ export default function StockSheetPage() {
   const categoryTouchedRef = useRef<boolean>(false);
   const [newQty, setNewQty] = useState<string>('');
   const [newUnit, setNewUnit] = useState<string>('packet');
+  const [newPrice, setNewPrice] = useState<string>('');
+  const [priceMode, setPriceMode] = useState<'per_unit' | 'total'>('per_unit');
+  const [restockCurrentBalance, setRestockCurrentBalance] = useState<number>(0);
   const [newDate, setNewDate] = useState<string>(todayStr);
   const [newDateText, setNewDateText] = useState<string>(() => formatDateInputDDMMYYYY(todayStr));
   const [newThreshold, setNewThreshold] = useState<string>('');
@@ -214,6 +223,7 @@ export default function StockSheetPage() {
   const [editingThresholdKey, setEditingThresholdKey] = useState<string | null>(null);
   const [thresholdDraft, setThresholdDraft] = useState<string>('');
   const [editingDateRowId, setEditingDateRowId] = useState<string | null>(null);
+  const [showRefillBreakup, setShowRefillBreakup] = useState<boolean>(false);
 
   // Export & Carry-over loading flags
   const [exportingImage, setExportingImage] = useState<boolean>(false);
@@ -675,6 +685,112 @@ export default function StockSheetPage() {
     return map;
   }, [orderedVisibleRows]);
 
+  const grandTotalMetrics = useMemo(() => {
+    let pricedCount = 0;
+    let alertPricedCount = 0;
+    let totalUnitRates = 0;
+    let totalAddedCost = 0;
+    let totalUsedCost = 0;
+    let totalLeftValue = 0;
+    let totalAlertTargetValue = 0;
+
+    for (const s of filteredSummaries) {
+      if (s.unitPrice !== null) {
+        pricedCount += 1;
+        totalUnitRates += s.unitPrice;
+        totalAddedCost += s.totalStockCost ?? 0;
+        totalUsedCost += s.totalUsedCost ?? 0;
+        totalLeftValue += s.remainingStockValue ?? 0;
+      }
+      if (s.alertThresholdValue !== null) {
+        alertPricedCount += 1;
+        totalAlertTargetValue += s.alertThresholdValue;
+      }
+    }
+
+    return {
+      pricedCount,
+      alertPricedCount,
+      totalUnitRates: roundCurrency(totalUnitRates),
+      totalAddedCost: roundCurrency(totalAddedCost),
+      totalUsedCost: roundCurrency(totalUsedCost),
+      totalLeftValue: roundCurrency(totalLeftValue),
+      totalAlertTargetValue: roundCurrency(totalAlertTargetValue),
+    };
+  }, [filteredSummaries]);
+
+  const refillInvestmentTotals = useMemo(() => {
+    let pricedCount = 0;
+    let alertPricedCount = 0;
+    let perUnitTotal = 0;
+    let alertLimitTotal = 0;
+
+    for (const s of refillAlertItems) {
+      if (s.unitPrice !== null) {
+        pricedCount += 1;
+        perUnitTotal += s.unitPrice;
+      }
+      if (s.alertThresholdValue !== null) {
+        alertPricedCount += 1;
+        alertLimitTotal += s.alertThresholdValue;
+      }
+    }
+
+    return {
+      pricedCount,
+      alertPricedCount,
+      perUnitTotal: roundCurrency(perUnitTotal),
+      alertLimitTotal: roundCurrency(alertLimitTotal),
+    };
+  }, [refillAlertItems]);
+
+  const modalPricingPreview = useMemo(() => {
+    const qtyNum = Number(newQty);
+    const hasQty = !Number.isNaN(qtyNum) && qtyNum > 0;
+    const rawPrice = newPrice.trim() !== '' ? Number(newPrice) : null;
+    const validPrice = rawPrice !== null && !Number.isNaN(rawPrice) && rawPrice >= 0;
+
+    let unitPrice: number | null = null;
+    let batchTotal: number | null = null;
+
+    if (validPrice && rawPrice !== null) {
+      if (priceMode === 'per_unit') {
+        unitPrice = roundUnitPrice(rawPrice);
+        batchTotal = hasQty ? roundCurrency(qtyNum * rawPrice) : null;
+      } else {
+        batchTotal = roundCurrency(rawPrice);
+        unitPrice = hasQty ? roundUnitPrice(rawPrice / qtyNum) : null;
+      }
+    }
+
+    const thresholdNum =
+      newThreshold.trim() !== '' && !Number.isNaN(Number(newThreshold))
+        ? roundQty(Math.max(0, Number(newThreshold)))
+        : null;
+    const alertTotal =
+      unitPrice !== null && thresholdNum !== null
+        ? roundCurrency(thresholdNum * unitPrice)
+        : null;
+
+    const afterRestockQty =
+      modalMode === 'restock' && hasQty ? roundQty(restockCurrentBalance + qtyNum) : null;
+    const afterRestockValue =
+      afterRestockQty !== null && unitPrice !== null
+        ? roundCurrency(afterRestockQty * unitPrice)
+        : null;
+
+    return {
+      hasQty,
+      qtyNum: hasQty ? roundQty(qtyNum) : 0,
+      unitPrice,
+      batchTotal,
+      thresholdNum,
+      alertTotal,
+      afterRestockQty,
+      afterRestockValue,
+    };
+  }, [newQty, newPrice, priceMode, newThreshold, modalMode, restockCurrentBalance]);
+
   const activeEditingContext = useMemo(() => {
     if (!editingCell) return null;
     const row = rows.find((r) => r._id === editingCell.rowId);
@@ -698,12 +814,15 @@ export default function StockSheetPage() {
     setModalMode('add');
     setEditingRowId(null);
     setEditingRowUsed(0);
+    setRestockCurrentBalance(0);
     setNewItemName('');
     setNewCategory(categoryFilter !== 'all' ? categoryFilter : 'Veg');
     setCustomTagInput('');
     categoryTouchedRef.current = categoryFilter !== 'all';
     setNewQty('');
     setNewUnit('packet');
+    setNewPrice('');
+    setPriceMode('per_unit');
     setNewDate(defaultModalDate);
     setNewDateText(formatDateInputDDMMYYYY(defaultModalDate));
     setNewThreshold('');
@@ -715,17 +834,26 @@ export default function StockSheetPage() {
     itemName: string,
     unit: string,
     existingThreshold?: number | null,
-    existingCategory?: StockCategory
+    existingCategory?: StockCategory,
+    existingUnitPrice?: number | null,
+    currentBalance?: number
   ) => {
     setModalMode('restock');
     setEditingRowId(null);
     setEditingRowUsed(0);
+    setRestockCurrentBalance(currentBalance ?? 0);
     setNewItemName(itemName);
     setNewCategory(existingCategory || inferStockCategoryFromName(itemName) || 'Other');
     setCustomTagInput('');
     categoryTouchedRef.current = true;
     setNewQty('');
     setNewUnit(unit || 'packet');
+    setPriceMode('per_unit');
+    setNewPrice(
+      existingUnitPrice !== undefined && existingUnitPrice !== null
+        ? String(existingUnitPrice)
+        : ''
+    );
     setNewDate(defaultModalDate);
     setNewDateText(formatDateInputDDMMYYYY(defaultModalDate));
     setNewThreshold(
@@ -742,12 +870,17 @@ export default function StockSheetPage() {
     setModalMode('edit');
     setEditingRowId(row._id);
     setEditingRowUsed(totalUsed);
+    setRestockCurrentBalance(0);
     setNewItemName(row.itemName);
     setNewCategory(normalizeStockCategory(row.category));
     setCustomTagInput('');
     categoryTouchedRef.current = true;
     setNewQty(String(row.openingQuantity));
     setNewUnit(row.unit || '');
+    setPriceMode('per_unit');
+    setNewPrice(
+      row.unitPrice !== undefined && row.unitPrice !== null ? String(row.unitPrice) : ''
+    );
     setNewDate(row.receivedDate);
     setNewDateText(formatDateInputDDMMYYYY(row.receivedDate));
     setNewThreshold(
@@ -799,6 +932,19 @@ export default function StockSheetPage() {
         ? Math.max(0, Number(newThreshold))
         : null;
 
+    let parsedUnitPrice: number | null = null;
+    if (newPrice.trim() !== '') {
+      const numPrice = Number(newPrice);
+      if (Number.isNaN(numPrice) || numPrice < 0) {
+        setError('Price must be 0 or greater.');
+        return;
+      }
+      parsedUnitPrice =
+        priceMode === 'per_unit'
+          ? roundUnitPrice(numPrice)
+          : roundUnitPrice(numPrice / qtyNum);
+    }
+
     const finalCategory = normalizeStockCategory(newCategory);
     if (finalCategory !== 'Other') {
       const nextTags = saveCustomTag(cacheScopeRef.current, finalCategory);
@@ -816,6 +962,7 @@ export default function StockSheetPage() {
           category: finalCategory,
           openingQuantity: qtyNum,
           unit: newUnit.trim(),
+          unitPrice: parsedUnitPrice,
           receivedDate: parsedIsoDate,
           lowStockThreshold: parsedThreshold,
         });
@@ -838,6 +985,7 @@ export default function StockSheetPage() {
           category: finalCategory,
           openingQuantity: qtyNum,
           unit: newUnit.trim(),
+          unitPrice: parsedUnitPrice,
           receivedDate: parsedIsoDate,
           lowStockThreshold: parsedThreshold,
         });
@@ -1369,11 +1517,147 @@ export default function StockSheetPage() {
 
       {/* Refill Needed Alert Strip */}
       {!loading && refillAlertItems.length > 0 && (
-        <div className="bg-amber-50 border border-amber-300 rounded-2xl p-3.5 shadow-2xs flex flex-col gap-2">
-          <div className="flex items-center gap-2 text-xs font-black text-amber-950 uppercase tracking-wide">
-            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-            <span>Refill Needed ({refillAlertItems.length})</span>
+        <div className="bg-amber-50 border border-amber-300 rounded-2xl p-3.5 shadow-2xs flex flex-col gap-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-black text-amber-950 uppercase tracking-wide">
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+              <span>Refill Needed ({refillAlertItems.length})</span>
+            </div>
+
+            {refillInvestmentTotals.pricedCount > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setShowRefillBreakup((v) => !v)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-white hover:bg-amber-100/70 border border-amber-300 text-amber-950 font-bold cursor-pointer transition-colors touch-manipulation"
+                  title="Click to see detailed per-unit and alert limit breakup"
+                >
+                  <span className="text-amber-700 font-semibold">Per 1 Unit Total:</span>
+                  <strong className="font-black text-gray-900">
+                    {formatCurrency(refillInvestmentTotals.perUnitTotal)}
+                  </strong>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowRefillBreakup((v) => !v)}
+                  aria-expanded={showRefillBreakup}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-amber-900 hover:bg-black text-white font-bold cursor-pointer transition-colors touch-manipulation"
+                  title="Click to view detailed alert limit breakup"
+                >
+                  <span className="text-amber-200 font-semibold">Alert Limit Total:</span>
+                  <strong className="font-black">
+                    {refillInvestmentTotals.alertPricedCount > 0
+                      ? formatCurrency(refillInvestmentTotals.alertLimitTotal)
+                      : '—'}
+                  </strong>
+                  {showRefillBreakup ? (
+                    <ChevronUp className="w-3.5 h-3.5 text-amber-200 ml-0.5" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5 text-amber-200 ml-0.5" />
+                  )}
+                </button>
+              </div>
+            )}
           </div>
+
+          {/* Clickable Detailed Cost Breakup Table */}
+          {showRefillBreakup && refillInvestmentTotals.pricedCount > 0 && (
+            <div className="bg-white border border-amber-300 rounded-xl overflow-hidden shadow-2xs">
+              <div className="flex items-center justify-between gap-2 px-3 py-2 bg-amber-100/60 border-b border-amber-200">
+                <span className="text-[11px] font-black uppercase tracking-wider text-amber-950">
+                  Refill Cost Breakup (Per 1 Unit &amp; Alert Limit)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowRefillBreakup(false)}
+                  className="text-[11px] font-bold text-amber-900 hover:text-black cursor-pointer touch-manipulation px-1.5 py-0.5 rounded hover:bg-amber-200/50"
+                >
+                  Hide
+                </button>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[540px] text-xs border-collapse">
+                  <thead>
+                    <tr className="bg-amber-50/70 border-b border-amber-200 text-amber-950 text-[10px] uppercase tracking-wider">
+                      <th className="text-left font-black px-3 py-2">Item</th>
+                      <th className="text-right font-black px-3 py-2">Stock Left</th>
+                      <th className="text-right font-black px-3 py-2">Per 1 Unit Price</th>
+                      <th className="text-right font-black px-3 py-2">Alert Limit</th>
+                      <th className="text-right font-black px-3 py-2">Alert Total</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-amber-100">
+                    {refillAlertItems.map((item) => {
+                      const unitLabel = item.unit || 'unit';
+                      return (
+                        <tr key={`breakup-${item.key}`} className="hover:bg-amber-50/40">
+                          <td className="px-3 py-2 font-bold text-gray-900 whitespace-nowrap">
+                            {item.itemName}
+                          </td>
+                          <td className="px-3 py-2 text-right whitespace-nowrap">
+                            <span
+                              className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full ${
+                                item.status === 'out'
+                                  ? 'bg-red-100 text-red-800'
+                                  : 'bg-amber-100 text-amber-900'
+                              }`}
+                            >
+                              {item.totalBalance <= 0
+                                ? 'Out of stock'
+                                : `${formatQuantityWithUnit(item.totalBalance, item.unit)} left`}
+                            </span>
+                          </td>
+                          <td className="px-3 py-2 text-right font-bold text-gray-900 whitespace-nowrap">
+                            {item.unitPrice !== null ? (
+                              <span>
+                                {formatCurrency(item.unitPrice)}
+                                <span className="text-[10px] text-gray-500 font-semibold ml-1">
+                                  / {unitLabel}
+                                </span>
+                              </span>
+                            ) : (
+                              <span className="text-gray-400 font-medium">—</span>
+                            )}
+                          </td>
+                          <td className="px-3 py-2 text-right font-semibold text-gray-700 whitespace-nowrap">
+                            {item.lowStockThreshold !== null ? (
+                              `${item.lowStockThreshold} ${unitLabel}`
+                            ) : (
+                              <span className="text-gray-400 font-normal">No alert set</span>
+                            )}
+                          </td>
+                          <td className="px-3 py-2 text-right font-black text-emerald-800 whitespace-nowrap">
+                            {item.unitPrice !== null && item.alertThresholdValue !== null
+                              ? formatCurrency(item.alertThresholdValue)
+                              : '—'}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                  <tfoot>
+                    <tr className="bg-amber-950 text-white">
+                      <td colSpan={2} className="px-3 py-2 text-xs font-black uppercase tracking-wider">
+                        Total Investment
+                      </td>
+                      <td className="px-3 py-2 text-right text-xs font-black text-sky-300 whitespace-nowrap">
+                        {formatCurrency(refillInvestmentTotals.perUnitTotal)}
+                      </td>
+                      <td className="px-3 py-2 text-right text-[10px] font-semibold text-amber-200 whitespace-nowrap">
+                        {refillInvestmentTotals.alertPricedCount} priced
+                      </td>
+                      <td className="px-3 py-2 text-right text-xs font-black text-emerald-300 whitespace-nowrap">
+                        {refillInvestmentTotals.alertPricedCount > 0
+                          ? formatCurrency(refillInvestmentTotals.alertLimitTotal)
+                          : '—'}
+                      </td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            </div>
+          )}
           <div className="flex flex-col sm:flex-row sm:flex-wrap gap-2">
             {refillAlertItems.map((item) => (
               <div
@@ -1393,6 +1677,14 @@ export default function StockSheetPage() {
                       ? ` (~${item.estimatedDaysLeft}d)`
                       : ''}
                   </span>
+                  {item.unitPrice !== null && (
+                    <span className="text-[10px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded-md">
+                      {formatUnitRate(item.unitPrice, item.unit)}
+                      {item.alertThresholdValue !== null
+                        ? ` • Alert ${item.lowStockThreshold}: ${formatCurrency(item.alertThresholdValue)}`
+                        : ''}
+                    </span>
+                  )}
                 </div>
                 <button
                   type="button"
@@ -1401,7 +1693,9 @@ export default function StockSheetPage() {
                       item.itemName,
                       item.unit,
                       item.lowStockThreshold,
-                      item.category
+                      item.category,
+                      item.unitPrice,
+                      item.totalBalance
                     )
                   }
                   className="inline-flex items-center gap-1 px-2.5 py-1 bg-[#C0181A] hover:bg-[#A01416] text-white font-bold text-[11px] rounded-lg transition-colors cursor-pointer shrink-0 touch-manipulation"
@@ -2077,7 +2371,9 @@ export default function StockSheetPage() {
                                   item.itemName,
                                   item.unit,
                                   item.lowStockThreshold,
-                                  item.category
+                                  item.category,
+                                  item.unitPrice,
+                                  item.totalBalance
                                 )
                               }
                               className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-gray-900 hover:bg-[#C0181A] text-white text-[11px] font-bold rounded-xl transition-colors cursor-pointer touch-manipulation"
@@ -2135,6 +2431,40 @@ export default function StockSheetPage() {
                           </div>
                         </div>
 
+                        {/* Valuation & Alert Limit Amount Strip (optional price) */}
+                        {item.unitPrice !== null && (
+                          <div className="grid grid-cols-3 gap-2 bg-emerald-50/60 border border-emerald-200/80 rounded-xl p-2 text-center">
+                            <div>
+                              <span className="text-[9px] font-bold text-emerald-700/80 uppercase block">
+                                Price / {item.unit || 'unit'}
+                              </span>
+                              <span className="text-[11px] font-extrabold text-gray-900">
+                                {formatUnitRate(item.unitPrice, item.unit)}
+                              </span>
+                            </div>
+                            <div className="border-x border-emerald-200/60">
+                              <span className="text-[9px] font-bold text-emerald-700/80 uppercase block">
+                                Amount Left
+                              </span>
+                              <span className="text-[11px] font-black text-emerald-900">
+                                {formatCurrency(item.remainingStockValue ?? 0)}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="text-[9px] font-bold text-emerald-700/80 uppercase block">
+                                {item.lowStockThreshold !== null
+                                  ? `Alert (${item.lowStockThreshold})`
+                                  : 'Alert Cost'}
+                              </span>
+                              <span className="text-[11px] font-extrabold text-gray-900">
+                                {item.alertThresholdValue !== null
+                                  ? formatCurrency(item.alertThresholdValue)
+                                  : '—'}
+                              </span>
+                            </div>
+                          </div>
+                        )}
+
                         {/* Delivery Log History */}
                         <div className="flex flex-col gap-1">
                           <span className="text-[10px] font-bold uppercase tracking-wider text-gray-400">
@@ -2144,11 +2474,20 @@ export default function StockSheetPage() {
                             {item.deliveryLog.map((d) => (
                               <div
                                 key={d.key}
-                                className="flex items-center justify-between text-[11px] bg-white border border-gray-100 rounded-lg px-2.5 py-1.5"
+                                className="flex items-center justify-between gap-2 text-[11px] bg-white border border-gray-100 rounded-lg px-2.5 py-1.5"
                               >
                                 <span className="font-bold text-gray-900">{d.formattedDate}</span>
-                                <span className="font-bold text-emerald-700">
+                                <span className="font-bold text-emerald-700 text-right">
                                   +{formatQuantityWithUnit(d.quantity, item.unit)}
+                                  {d.totalCost !== null && (
+                                    <span className="text-gray-500 font-semibold ml-1.5">
+                                      ({formatCurrency(d.totalCost)}
+                                      {d.unitPrice !== null
+                                        ? ` @ ${formatUnitRate(d.unitPrice, item.unit)}`
+                                        : ''}
+                                      )
+                                    </span>
+                                  )}
                                 </span>
                               </div>
                             ))}
@@ -2222,6 +2561,106 @@ export default function StockSheetPage() {
                 </div>
               </div>
             ))}
+
+            {/* Bottom Stock Valuation & Grand Total Table */}
+            <div className="mt-2 border-t-2 border-gray-200 pt-4 flex flex-col gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs sm:text-sm font-black text-gray-900 uppercase tracking-wider">
+                    Inventory Amount &amp; Grand Total
+                  </h3>
+                  <p className="text-[11px] text-gray-500 font-medium">
+                    Calculated per unit from priced deliveries, showing stock left &amp; live alert-limit totals.
+                  </p>
+                </div>
+                <span className="text-[11px] font-bold text-gray-500">
+                  {grandTotalMetrics.pricedCount} of {filteredSummaries.length} priced
+                </span>
+              </div>
+
+              <div className="overflow-x-auto border border-gray-200 rounded-xl bg-white">
+                <table className="w-full min-w-[620px] text-xs border-collapse">
+                  <thead>
+                    <tr className="bg-gray-50 border-b border-gray-200 text-gray-600 text-[10px] uppercase tracking-wider">
+                      <th className="text-left font-black px-3 py-2">Item</th>
+                      <th className="text-right font-black px-3 py-2">Stock Left</th>
+                      <th className="text-right font-black px-3 py-2">Rate / 1 Unit</th>
+                      <th className="text-right font-black px-3 py-2">Alert Limit Target</th>
+                      <th className="text-right font-black px-3 py-2">Amount Left</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-100">
+                    {filteredSummaries.map((item) => (
+                      <tr key={`val-${item.key}`} className="hover:bg-gray-50/70">
+                        <td className="px-3 py-2 font-bold text-gray-900">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span>{item.itemName}</span>
+                            <span
+                              className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded-full border ${getCategoryBadgeStyle(item.category)}`}
+                            >
+                              {item.category}
+                            </span>
+                          </div>
+                        </td>
+                        <td className="px-3 py-2 text-right font-semibold text-gray-800 whitespace-nowrap">
+                          {formatQuantityWithUnit(item.totalBalance, item.unit)}
+                        </td>
+                        <td className="px-3 py-2 text-right font-semibold text-gray-700 whitespace-nowrap">
+                          {item.unitPrice !== null
+                            ? formatUnitRate(item.unitPrice, item.unit)
+                            : '—'}
+                        </td>
+                        <td className="px-3 py-2 text-right font-semibold text-gray-700 whitespace-nowrap">
+                          {item.lowStockThreshold !== null ? (
+                            item.alertThresholdValue !== null ? (
+                              <span>
+                                {formatQuantityWithUnit(item.lowStockThreshold, item.unit)} ={' '}
+                                <strong className="text-gray-900">
+                                  {formatCurrency(item.alertThresholdValue)}
+                                </strong>
+                              </span>
+                            ) : (
+                              formatQuantityWithUnit(item.lowStockThreshold, item.unit)
+                            )
+                          ) : (
+                            '—'
+                          )}
+                        </td>
+                        <td className="px-3 py-2 text-right font-black text-emerald-800 whitespace-nowrap">
+                          {item.remainingStockValue !== null
+                            ? formatCurrency(item.remainingStockValue)
+                            : '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot>
+                    <tr className="bg-gray-900 text-white">
+                      <td colSpan={2} className="px-3 py-2.5 text-xs font-black uppercase tracking-wider">
+                        Grand Total
+                        <span className="text-[10px] font-normal text-gray-300 ml-2 normal-case">
+                          (Added: {formatCurrency(grandTotalMetrics.totalAddedCost)} • Used:{' '}
+                          {formatCurrency(grandTotalMetrics.totalUsedCost)})
+                        </span>
+                      </td>
+                      <td className="px-3 py-2.5 text-right text-xs font-extrabold whitespace-nowrap text-sky-300">
+                        {grandTotalMetrics.pricedCount > 0
+                          ? formatCurrency(grandTotalMetrics.totalUnitRates)
+                          : '—'}
+                      </td>
+                      <td className="px-3 py-2.5 text-right text-xs font-extrabold whitespace-nowrap text-amber-300">
+                        {grandTotalMetrics.alertPricedCount > 0
+                          ? formatCurrency(grandTotalMetrics.totalAlertTargetValue)
+                          : '—'}
+                      </td>
+                      <td className="px-3 py-2.5 text-right text-sm font-black whitespace-nowrap text-emerald-300">
+                        {formatCurrency(grandTotalMetrics.totalLeftValue)}
+                      </td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            </div>
           </div>
         )}
       </div>
@@ -2387,6 +2826,101 @@ export default function StockSheetPage() {
                     {u}
                   </button>
                 ))}
+              </div>
+
+              {/* Optional Price Input + Live Per-Unit & Restock Estimate */}
+              <div className="flex flex-col gap-2 bg-gray-50/80 border border-gray-200 rounded-xl p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="text-xs font-bold text-gray-700">
+                    Price (₹){' '}
+                    <span className="text-[11px] font-normal text-gray-400">(Optional)</span>
+                  </label>
+                  <div className="inline-flex rounded-lg border border-gray-200 bg-white p-0.5 text-[11px] font-bold">
+                    <button
+                      type="button"
+                      onClick={() => setPriceMode('per_unit')}
+                      className={`px-2 py-0.5 rounded-md cursor-pointer transition-colors ${
+                        priceMode === 'per_unit'
+                          ? 'bg-gray-900 text-white'
+                          : 'text-gray-600 hover:text-gray-900'
+                      }`}
+                    >
+                      Per 1 {newUnit.trim() || 'unit'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPriceMode('total')}
+                      className={`px-2 py-0.5 rounded-md cursor-pointer transition-colors ${
+                        priceMode === 'total'
+                          ? 'bg-gray-900 text-white'
+                          : 'text-gray-600 hover:text-gray-900'
+                      }`}
+                    >
+                      Total Price
+                    </button>
+                  </div>
+                </div>
+
+                <input
+                  type="number"
+                  step="any"
+                  min="0"
+                  placeholder={
+                    priceMode === 'per_unit'
+                      ? `e.g. price for 1 ${newUnit.trim() || 'unit'}`
+                      : 'e.g. total amount paid'
+                  }
+                  value={newPrice}
+                  onChange={(e) => setNewPrice(e.target.value)}
+                  className="w-full text-sm font-semibold px-3 py-2 bg-white border border-gray-200 rounded-xl focus:border-[#C0181A] outline-none"
+                />
+
+                {modalPricingPreview.unitPrice !== null && (
+                  <div className="flex flex-col gap-1 text-[11px] bg-white border border-emerald-200 rounded-lg px-2.5 py-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-gray-600 font-semibold">
+                        Price per 1 {newUnit.trim() || 'unit'}:
+                      </span>
+                      <span className="font-black text-gray-900">
+                        {formatUnitRate(modalPricingPreview.unitPrice, newUnit)}
+                      </span>
+                    </div>
+                    {modalPricingPreview.batchTotal !== null && (
+                      <div className="flex items-center justify-between">
+                        <span className="text-gray-600 font-semibold">
+                          {modalMode === 'restock'
+                            ? `Restock Total (${modalPricingPreview.qtyNum} ${newUnit.trim() || 'unit'}):`
+                            : `Total Amount (${modalPricingPreview.qtyNum} ${newUnit.trim() || 'unit'}):`}
+                        </span>
+                        <span className="font-black text-emerald-800">
+                          {formatCurrency(modalPricingPreview.batchTotal)}
+                        </span>
+                      </div>
+                    )}
+                    {modalPricingPreview.afterRestockValue !== null && (
+                      <div className="flex items-center justify-between">
+                        <span className="text-gray-600 font-semibold">
+                          Expected Inventory Total ({modalPricingPreview.afterRestockQty}{' '}
+                          {newUnit.trim() || 'unit'}):
+                        </span>
+                        <span className="font-black text-gray-900">
+                          {formatCurrency(modalPricingPreview.afterRestockValue)}
+                        </span>
+                      </div>
+                    )}
+                    {modalPricingPreview.alertTotal !== null && (
+                      <div className="flex items-center justify-between border-t border-gray-100 pt-1 mt-0.5">
+                        <span className="text-amber-800 font-semibold">
+                          Alert Limit Total ({modalPricingPreview.thresholdNum}{' '}
+                          {newUnit.trim() || 'unit'}):
+                        </span>
+                        <span className="font-black text-amber-900">
+                          {formatCurrency(modalPricingPreview.alertTotal)}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
