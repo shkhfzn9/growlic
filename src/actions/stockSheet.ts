@@ -7,6 +7,7 @@ import type {
   AddDeliveryRowInput,
   StockCategory,
   UpdateDayUsageInput,
+  UpdateStockRowInput,
 } from '@/features/stockSheet';
 import { validateSession, getAdminByRestaurantId, hasPermission } from '@/features/auth';
 
@@ -202,6 +203,21 @@ export async function updateStockItemCategoryAction(
   } catch (error) {
     console.error('Error in updateStockItemCategoryAction:', error);
     const message = error instanceof Error ? error.message : 'Failed to update category';
+    throw new Error(message);
+  }
+}
+
+export async function updateStockRowAction(input: UpdateStockRowInput) {
+  try {
+    const admin = await checkAdminAuth();
+    if (!hasPermission(admin.role, 'edit_menu') && !hasPermission(admin.role, 'manage_orders')) {
+      throw new Error('Forbidden: Insufficient permissions to edit stock row');
+    }
+    const updated = await stockSheetService.updateStockRowDetails(admin.restaurantId, input);
+    return JSON.parse(JSON.stringify(updated));
+  } catch (error) {
+    console.error('Error in updateStockRowAction:', error);
+    const message = error instanceof Error ? error.message : 'Failed to update stock row';
     throw new Error(message);
   }
 }
