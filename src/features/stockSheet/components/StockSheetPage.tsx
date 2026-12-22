@@ -32,9 +32,10 @@ import {
   syncCarryOverAction,
   updateStockItemThresholdAction,
   updateStockItemCategoryAction,
+  updateStockRowAction,
 } from '@/actions/stockSheet';
 import { getRestaurantDetails } from '@/actions/auth';
-import { IStockSheetRow, STOCK_CATEGORIES, StockCategory } from '../types';
+import { IStockSheetRow, StockCategory } from '../types';
 import {
   calculateRowUsageAndBalance,
   computeItemHealthSummaries,
@@ -42,6 +43,7 @@ import {
   formatMonthLabel,
   formatQuantityWithUnit,
   formatReceiptDate,
+  getAllAvailableStockCategories,
   getCurrentIstDateStr,
   getCurrentIstMonthKey,
   getDayCellDisplay,
@@ -65,20 +67,22 @@ import {
   getOutboxEntryKey,
   isSnapshotFresh,
   normalizeCacheScope,
+  readCustomTags,
   readMonthOutbox,
   readMonthSnapshot,
   reconcileRowsWithOutbox,
   removeOutboxEntries,
   removeOutboxForRow,
   rollbackOutboxOnRows,
+  saveCustomTag,
   StockSheetMonthSnapshot,
   upsertOutboxEntries,
   writeMonthSnapshot,
 } from '../localCache';
 
-const QUICK_UNITS = ['packet', 'kg', 'g', 'litre', 'ml', 'bottle', 'pcs', 'box'];
+const QUICK_UNITS = ['packet', 'portion', 'kg', 'g', 'litre', 'ml', 'bottle', 'pcs', 'box', 'plate'];
 
-const CATEGORY_BADGE_STYLES: Record<StockCategory, string> = {
+const CATEGORY_BADGE_STYLES: Record<string, string> = {
   Veg: 'bg-emerald-50 text-emerald-800 border-emerald-200',
   Meat: 'bg-rose-50 text-rose-800 border-rose-200',
   Chicken: 'bg-orange-50 text-orange-800 border-orange-200',
@@ -88,7 +92,7 @@ const CATEGORY_BADGE_STYLES: Record<StockCategory, string> = {
   Other: 'bg-slate-100 text-slate-700 border-slate-200',
 };
 
-const CATEGORY_BAND_STYLES: Record<StockCategory, string> = {
+const CATEGORY_BAND_STYLES: Record<string, string> = {
   Veg: 'bg-emerald-50/90 text-emerald-950 border-emerald-300',
   Meat: 'bg-rose-50/90 text-rose-950 border-rose-300',
   Chicken: 'bg-orange-50/90 text-orange-950 border-orange-300',
@@ -97,6 +101,42 @@ const CATEGORY_BAND_STYLES: Record<StockCategory, string> = {
   Spices: 'bg-amber-50/90 text-amber-950 border-amber-300',
   Other: 'bg-slate-100 text-slate-800 border-slate-300',
 };
+
+const CUSTOM_BADGE_PALETTE = [
+  'bg-indigo-50 text-indigo-800 border-indigo-200',
+  'bg-teal-50 text-teal-800 border-teal-200',
+  'bg-purple-50 text-purple-800 border-purple-200',
+  'bg-cyan-50 text-cyan-800 border-cyan-200',
+];
+
+const CUSTOM_BAND_PALETTE = [
+  'bg-indigo-50/90 text-indigo-950 border-indigo-300',
+  'bg-teal-50/90 text-teal-950 border-teal-300',
+  'bg-purple-50/90 text-purple-950 border-purple-300',
+  'bg-cyan-50/90 text-cyan-950 border-cyan-300',
+];
+
+function hashCategoryIndex(label: string, mod: number): number {
+  let sum = 0;
+  for (let i = 0; i < label.length; i++) {
+    sum = (sum * 31 + label.charCodeAt(i)) % mod;
+  }
+  return Math.abs(sum);
+}
+
+function getCategoryBadgeStyle(category: string): string {
+  return (
+    CATEGORY_BADGE_STYLES[category] ||
+    CUSTOM_BADGE_PALETTE[hashCategoryIndex(category, CUSTOM_BADGE_PALETTE.length)]
+  );
+}
+
+function getCategoryBandStyle(category: string): string {
+  return (
+    CATEGORY_BAND_STYLES[category] ||
+    CUSTOM_BAND_PALETTE[hashCategoryIndex(category, CUSTOM_BAND_PALETTE.length)]
+  );
+}
 
 export default function StockSheetPage() {
   const auth = useSelector((state: RootState) => state.auth);
@@ -147,11 +187,17 @@ export default function StockSheetPage() {
   const flushQueuedRef = useRef<boolean>(false);
   const monthCacheRef = useRef<Map<string, StockSheetMonthSnapshot>>(new Map());
 
-  // Add New Delivery / Restock Modal
+  // Add New Delivery / Restock / Edit Stock Item Modal
   const [showAddModal, setShowAddModal] = useState<boolean>(false);
-  const [isRestockMode, setIsRestockMode] = useState<boolean>(false);
+  const [modalMode, setModalMode] = useState<'add' | 'restock' | 'edit'>('add');
+  const [editingRowId, setEditingRowId] = useState<string | null>(null);
+  const [editingRowUsed, setEditingRowUsed] = useState<number>(0);
   const [newItemName, setNewItemName] = useState<string>('');
   const [newCategory, setNewCategory] = useState<StockCategory>('Veg');
+  const [customTags, setCustomTags] = useState<string[]>([]);
+  const [customTagInput, setCustomTagInput] = useState<string>('');
+  const [inlineTagItemKey, setInlineTagItemKey] = useState<string | null>(null);
+  const [inlineTagDraft, setInlineTagDraft] = useState<string>('');
   const categoryTouchedRef = useRef<boolean>(false);
   const [newQty, setNewQty] = useState<string>('');
   const [newUnit, setNewUnit] = useState<string>('packet');
@@ -187,6 +233,7 @@ export default function StockSheetPage() {
 
   useEffect(() => {
     cacheScopeRef.current = cacheScope;
+    setCustomTags(readCustomTags(cacheScope));
   }, [cacheScope]);
 
   const syncUnsavedState = useCallback((scope: string, targetMonth: string) => {
@@ -568,21 +615,22 @@ export default function StockSheetPage() {
     [itemHealthSummaries]
   );
 
+  const availableCategories = useMemo(
+    () => getAllAvailableStockCategories(rows, customTags),
+    [rows, customTags]
+  );
+
   const categoryCounts = useMemo(() => {
-    const counts: Record<StockCategory, number> = {
-      Veg: 0,
-      Meat: 0,
-      Chicken: 0,
-      Sauces: 0,
-      Packaging: 0,
-      Spices: 0,
-      Other: 0,
-    };
+    const counts: Record<string, number> = {};
+    availableCategories.forEach((c) => {
+      counts[c] = 0;
+    });
     itemHealthSummaries.forEach((s) => {
-      counts[normalizeStockCategory(s.category)] += 1;
+      const cat = normalizeStockCategory(s.category);
+      counts[cat] = (counts[cat] ?? 0) + 1;
     });
     return counts;
-  }, [itemHealthSummaries]);
+  }, [availableCategories, itemHealthSummaries]);
 
   const filteredSummaries = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -647,9 +695,12 @@ export default function StockSheetPage() {
   }, [monthKey, todayStr]);
 
   const openAddModal = () => {
-    setIsRestockMode(false);
+    setModalMode('add');
+    setEditingRowId(null);
+    setEditingRowUsed(0);
     setNewItemName('');
     setNewCategory(categoryFilter !== 'all' ? categoryFilter : 'Veg');
+    setCustomTagInput('');
     categoryTouchedRef.current = categoryFilter !== 'all';
     setNewQty('');
     setNewUnit('packet');
@@ -666,11 +717,12 @@ export default function StockSheetPage() {
     existingThreshold?: number | null,
     existingCategory?: StockCategory
   ) => {
-    setIsRestockMode(true);
+    setModalMode('restock');
+    setEditingRowId(null);
+    setEditingRowUsed(0);
     setNewItemName(itemName);
-    setNewCategory(
-      existingCategory || inferStockCategoryFromName(itemName) || 'Other'
-    );
+    setNewCategory(existingCategory || inferStockCategoryFromName(itemName) || 'Other');
+    setCustomTagInput('');
     categoryTouchedRef.current = true;
     setNewQty('');
     setNewUnit(unit || 'packet');
@@ -685,7 +737,39 @@ export default function StockSheetPage() {
     setShowAddModal(true);
   };
 
-  const handleAddDelivery = async (e: React.FormEvent) => {
+  const openEditRowModal = (row: IStockSheetRow) => {
+    const { totalUsed } = calculateRowUsageAndBalance(row);
+    setModalMode('edit');
+    setEditingRowId(row._id);
+    setEditingRowUsed(totalUsed);
+    setNewItemName(row.itemName);
+    setNewCategory(normalizeStockCategory(row.category));
+    setCustomTagInput('');
+    categoryTouchedRef.current = true;
+    setNewQty(String(row.openingQuantity));
+    setNewUnit(row.unit || '');
+    setNewDate(row.receivedDate);
+    setNewDateText(formatDateInputDDMMYYYY(row.receivedDate));
+    setNewThreshold(
+      row.lowStockThreshold !== undefined && row.lowStockThreshold !== null
+        ? String(row.lowStockThreshold)
+        : ''
+    );
+    setError('');
+    setShowAddModal(true);
+  };
+
+  const handleAddCustomTag = () => {
+    const normalized = normalizeStockCategory(customTagInput);
+    if (!customTagInput.trim() || normalized === 'Other') return;
+    const nextTags = saveCustomTag(cacheScopeRef.current, normalized);
+    setCustomTags(nextTags);
+    setNewCategory(normalized);
+    categoryTouchedRef.current = true;
+    setCustomTagInput('');
+  };
+
+  const handleSaveStockModal = async (e: React.FormEvent) => {
     e.preventDefault();
     if (addingRow) return;
 
@@ -696,6 +780,12 @@ export default function StockSheetPage() {
     }
     if (Number.isNaN(qtyNum) || qtyNum <= 0) {
       setError('Please enter a valid quantity greater than 0.');
+      return;
+    }
+    if (modalMode === 'edit' && roundQty(qtyNum) < editingRowUsed) {
+      setError(
+        `Quantity cannot be less than already-used stock (${formatQuantityWithUnit(editingRowUsed, newUnit)}).`
+      );
       return;
     }
     const parsedIsoDate = parseDateMonthYearToIso(newDateText) || newDate;
@@ -709,42 +799,78 @@ export default function StockSheetPage() {
         ? Math.max(0, Number(newThreshold))
         : null;
 
+    const finalCategory = normalizeStockCategory(newCategory);
+    if (finalCategory !== 'Other') {
+      const nextTags = saveCustomTag(cacheScopeRef.current, finalCategory);
+      setCustomTags(nextTags);
+    }
+
     setAddingRow(true);
     setError('');
     try {
       await flushPendingUsageUpdates(monthKey);
-      const saved = await addStockDeliveryAction({
-        monthKey,
-        itemName: newItemName.trim(),
-        category: newCategory,
-        openingQuantity: qtyNum,
-        unit: newUnit.trim(),
-        receivedDate: parsedIsoDate,
-        lowStockThreshold: parsedThreshold,
-      });
-      let wasMerged = false;
-      setRows((prev) => {
-        const exists = prev.some((r) => r._id === saved._id);
-        wasMerged = exists;
-        const nextRows = exists
-          ? prev.map((r) => (r._id === saved._id ? saved : r))
-          : [...prev, saved];
-        writeMonthSnapshot(cacheScopeRef.current, {
-          monthKey,
-          daysInMonth,
-          rows: nextRows,
-          hasPreviousMonthRows,
+      if (modalMode === 'edit' && editingRowId) {
+        const updated = await updateStockRowAction({
+          rowId: editingRowId,
+          itemName: newItemName.trim(),
+          category: finalCategory,
+          openingQuantity: qtyNum,
+          unit: newUnit.trim(),
+          receivedDate: parsedIsoDate,
+          lowStockThreshold: parsedThreshold,
         });
-        return nextRows;
-      });
-      setShowAddModal(false);
-      showToast(
-        wasMerged
-          ? `Added +${formatQuantityWithUnit(qtyNum, saved.unit)} to ${saved.itemName} (${formatReceiptDate(parsedIsoDate)})`
-          : `Added ${saved.itemName}: ${formatQuantityWithUnit(saved.openingQuantity, saved.unit)} (${formatReceiptDate(saved.receivedDate)})`
-      );
+        setRows((prev) => {
+          const nextRows = prev.map((r) => (r._id === updated._id ? updated : r));
+          writeMonthSnapshot(cacheScopeRef.current, {
+            monthKey,
+            daysInMonth,
+            rows: nextRows,
+            hasPreviousMonthRows,
+          });
+          return nextRows;
+        });
+        setShowAddModal(false);
+        showToast(`Updated ${updated.itemName}`);
+      } else {
+        const saved = await addStockDeliveryAction({
+          monthKey,
+          itemName: newItemName.trim(),
+          category: finalCategory,
+          openingQuantity: qtyNum,
+          unit: newUnit.trim(),
+          receivedDate: parsedIsoDate,
+          lowStockThreshold: parsedThreshold,
+        });
+        let wasMerged = false;
+        setRows((prev) => {
+          const exists = prev.some((r) => r._id === saved._id);
+          wasMerged = exists;
+          const nextRows = exists
+            ? prev.map((r) => (r._id === saved._id ? saved : r))
+            : [...prev, saved];
+          writeMonthSnapshot(cacheScopeRef.current, {
+            monthKey,
+            daysInMonth,
+            rows: nextRows,
+            hasPreviousMonthRows,
+          });
+          return nextRows;
+        });
+        setShowAddModal(false);
+        showToast(
+          wasMerged
+            ? `Added +${formatQuantityWithUnit(qtyNum, saved.unit)} to ${saved.itemName} (${formatReceiptDate(parsedIsoDate)})`
+            : `Added ${saved.itemName}: ${formatQuantityWithUnit(saved.openingQuantity, saved.unit)} (${formatReceiptDate(saved.receivedDate)})`
+        );
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to add delivery row');
+      setError(
+        err instanceof Error
+          ? err.message
+          : modalMode === 'edit'
+            ? 'Failed to update stock row'
+            : 'Failed to add delivery row'
+      );
     } finally {
       setAddingRow(false);
     }
@@ -811,14 +937,19 @@ export default function StockSheetPage() {
   const handleChangeItemCategory = async (
     itemName: string,
     unit: string,
-    nextCategory: StockCategory
+    nextCategoryRaw: StockCategory
   ) => {
+    const nextCategory = normalizeStockCategory(nextCategoryRaw);
+    if (nextCategory !== 'Other') {
+      const nextTags = saveCustomTag(cacheScopeRef.current, nextCategory);
+      setCustomTags(nextTags);
+    }
     const lowerName = itemName.trim().toLowerCase();
     const lowerUnit = (unit || '').trim().toLowerCase();
     const prevRows = rows;
     const nextRows = prevRows.map((r) =>
       r.itemName.trim().toLowerCase() === lowerName &&
-      (r.unit || '').trim().toLowerCase() === lowerUnit
+        (r.unit || '').trim().toLowerCase() === lowerUnit
         ? { ...r, category: nextCategory }
         : r
     );
@@ -1292,34 +1423,31 @@ export default function StockSheetPage() {
             <button
               type="button"
               onClick={() => setCategoryFilter('all')}
-              className={`px-3 py-1.5 text-xs font-extrabold rounded-xl whitespace-nowrap border transition-colors cursor-pointer touch-manipulation ${
-                categoryFilter === 'all'
-                  ? 'bg-[#C0181A] text-white border-[#C0181A]'
-                  : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
-              }`}
+              className={`px-3 py-1.5 text-xs font-extrabold rounded-xl whitespace-nowrap border transition-colors cursor-pointer touch-manipulation ${categoryFilter === 'all'
+                ? 'bg-[#C0181A] text-white border-[#C0181A]'
+                : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
+                }`}
             >
               All Categories ({itemHealthSummaries.length})
             </button>
-            {STOCK_CATEGORIES.filter((cat) => cat !== 'Other' || categoryCounts.Other > 0).map(
-              (cat) => {
-                const count = categoryCounts[cat];
-                const isActive = categoryFilter === cat;
-                return (
-                  <button
-                    key={cat}
-                    type="button"
-                    onClick={() => setCategoryFilter(cat)}
-                    className={`px-3 py-1.5 text-xs font-bold rounded-xl whitespace-nowrap border transition-colors cursor-pointer touch-manipulation ${
-                      isActive
-                        ? 'bg-gray-900 text-white border-gray-900'
-                        : `${CATEGORY_BADGE_STYLES[cat]} hover:opacity-85`
-                    }`}
-                  >
-                    {cat} ({count})
-                  </button>
-                );
-              }
-            )}
+            {availableCategories.map((cat) => {
+              const count = categoryCounts[cat] ?? 0;
+              const isActive = categoryFilter === cat;
+              return (
+                <button
+                  key={cat}
+                  type="button"
+                  onClick={() => setCategoryFilter(cat)}
+                  className={`px-3 py-1.5 text-xs font-bold rounded-xl whitespace-nowrap border transition-colors cursor-pointer touch-manipulation ${
+                    isActive
+                      ? 'bg-gray-900 text-white border-gray-900'
+                      : `${getCategoryBadgeStyle(cat)} hover:opacity-85`
+                  }`}
+                >
+                  {cat} ({count})
+                </button>
+              );
+            })}
           </div>
 
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
@@ -1441,13 +1569,13 @@ export default function StockSheetPage() {
                 <tr className="bg-[#F2EFE7]">
                   <th
                     rowSpan={2}
-                    className="sticky left-0 z-20 bg-[#F2EFE7] w-[96px] min-w-[96px] max-w-[96px] sm:w-[140px] sm:min-w-[140px] sm:max-w-[140px] px-2 sm:px-3 py-2 text-left text-[11px] sm:text-xs font-black tracking-wide border-b border-r border-slate-700 align-middle"
+                    className="sticky left-0 z-20 bg-[#F2EFE7] w-[112px] min-w-[112px] max-w-[112px] sm:w-[164px] sm:min-w-[164px] sm:max-w-[164px] px-2 sm:px-3 py-2 text-left text-[11px] sm:text-xs font-black tracking-wide border-b border-r border-slate-700 align-middle"
                   >
                     ITEM
                   </th>
                   <th
                     rowSpan={2}
-                    className="sticky left-[96px] sm:left-[140px] z-20 bg-[#F2EFE7] w-[76px] min-w-[76px] max-w-[76px] sm:w-[108px] sm:min-w-[108px] sm:max-w-[108px] px-2 sm:px-3 py-2 text-left text-[10px] sm:text-xs font-black tracking-wide border-b border-r border-slate-700 align-middle"
+                    className="sticky left-[112px] sm:left-[164px] z-20 bg-[#F2EFE7] w-[74px] min-w-[74px] max-w-[74px] sm:w-[108px] sm:min-w-[108px] sm:max-w-[108px] px-2 sm:px-3 py-2 text-left text-[10px] sm:text-xs font-black tracking-wide border-b border-r border-slate-700 align-middle"
                   >
                     QUANTITY
                   </th>
@@ -1455,13 +1583,13 @@ export default function StockSheetPage() {
                     colSpan={1 + daysInMonth}
                     className="bg-[#F2EFE7] px-2 sm:px-3 py-1.5 text-left text-[11px] sm:text-xs font-black tracking-wide border-b border-slate-500"
                   >
-                    <span className="sticky left-[180px] sm:left-[260px] inline-block">Date</span>
+                    <span className="sticky left-[194px] sm:left-[284px] inline-block">Date</span>
                   </th>
                 </tr>
 
                 {/* Row 2: empty receipt-date subheader + day numbers 1..daysInMonth */}
                 <tr className="bg-[#F7F4ED]">
-                  <th className="sticky left-[172px] sm:left-[248px] z-20 bg-[#F7F4ED] w-[64px] min-w-[64px] max-w-[64px] sm:w-[78px] sm:min-w-[78px] sm:max-w-[78px] h-8 border-b border-r-2 border-slate-700 shadow-[4px_0_8px_-4px_rgba(15,23,42,0.18)]" />
+                  <th className="sticky left-[186px] sm:left-[272px] z-20 bg-[#F7F4ED] w-[62px] min-w-[62px] max-w-[62px] sm:w-[78px] sm:min-w-[78px] sm:max-w-[78px] h-8 border-b border-r-2 border-slate-700 shadow-[4px_0_8px_-4px_rgba(15,23,42,0.18)]" />
                   {monthDays.map((day) => {
                     const isToday = todayDayNum === day;
                     return (
@@ -1501,7 +1629,7 @@ export default function StockSheetPage() {
                       <tr>
                         <td
                           colSpan={3 + daysInMonth}
-                          className={`px-2.5 sm:px-3 py-1.5 text-[11px] font-black uppercase tracking-wider border-b ${CATEGORY_BAND_STYLES[group.category]}`}
+                          className={`px-2.5 sm:px-3 py-1.5 text-[11px] font-black uppercase tracking-wider border-b ${getCategoryBandStyle(group.category)}`}
                         >
                           <span className="sticky left-2.5 sm:left-3 inline-flex items-center gap-2">
                             <span>{group.category}</span>
@@ -1518,32 +1646,53 @@ export default function StockSheetPage() {
                           <tr key={row._id} className={`${rowBg} group`}>
                         {/* Frozen ITEM */}
                         <td
-                          className={`sticky left-0 z-10 ${rowBg} w-[96px] min-w-[96px] max-w-[96px] sm:w-[140px] sm:min-w-[140px] sm:max-w-[140px] px-2 sm:px-3 py-2 font-bold text-[11px] sm:text-xs text-slate-900 border-b border-r border-slate-400`}
+                          className={`sticky left-0 z-10 ${rowBg} w-[112px] min-w-[112px] max-w-[112px] sm:w-[164px] sm:min-w-[164px] sm:max-w-[164px] px-1.5 sm:px-2.5 py-2 font-bold text-[11px] sm:text-xs text-slate-900 border-b border-r border-slate-400`}
                         >
-                          <div className="flex items-center justify-between gap-1">
-                            <span className="truncate" title={row.itemName}>
-                              {row.itemName}
-                            </span>
+                          <div className="flex items-center justify-between gap-0.5 sm:gap-1">
                             <button
                               type="button"
-                              onClick={() => handleDeleteRow(row)}
-                              className="opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 p-0.5 sm:p-1 text-slate-400 hover:text-red-600 rounded transition-opacity cursor-pointer shrink-0 touch-manipulation"
-                              title="Remove row"
-                              aria-label={`Remove ${row.itemName}`}
+                              onClick={() => openEditRowModal(row)}
+                              className="truncate text-left hover:text-[#C0181A] transition-colors cursor-pointer min-w-0 flex-1 touch-manipulation"
+                              title={`Edit ${row.itemName} (name, portion/unit, quantity, tag, date)`}
                             >
-                              <Trash2 className="w-3 h-3" />
+                              {row.itemName}
                             </button>
+                            <div className="flex items-center shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => openEditRowModal(row)}
+                                className="p-1 text-slate-400 hover:text-slate-800 rounded cursor-pointer touch-manipulation"
+                                title={`Edit ${row.itemName}`}
+                                aria-label={`Edit ${row.itemName}`}
+                              >
+                                <Pencil className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteRow(row)}
+                                className="p-1 text-slate-400 hover:text-red-600 rounded cursor-pointer touch-manipulation"
+                                title={`Delete ${row.itemName}`}
+                                aria-label={`Remove ${row.itemName}`}
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            </div>
                           </div>
                         </td>
 
                         {/* Frozen QUANTITY (shows live remaining balance, and original added qty below when used) */}
                         <td
-                          className={`sticky left-[96px] sm:left-[140px] z-10 ${rowBg} w-[76px] min-w-[76px] max-w-[76px] sm:w-[108px] sm:min-w-[108px] sm:max-w-[108px] px-2 sm:px-3 py-1.5 font-medium text-[11px] sm:text-xs text-slate-800 border-b border-r border-slate-400 whitespace-nowrap`}
+                          className={`sticky left-[112px] sm:left-[164px] z-10 ${rowBg} w-[74px] min-w-[74px] max-w-[74px] sm:w-[108px] sm:min-w-[108px] sm:max-w-[108px] px-1.5 sm:px-3 py-1.5 font-medium text-[11px] sm:text-xs text-slate-800 border-b border-r border-slate-400 whitespace-nowrap`}
                         >
                           {(() => {
                             const { totalUsed, balance } = calculateRowUsageAndBalance(row);
                             return (
-                              <div className="flex flex-col leading-tight min-w-0">
+                              <button
+                                type="button"
+                                onClick={() => openEditRowModal(row)}
+                                className="flex flex-col leading-tight min-w-0 w-full text-left cursor-pointer touch-manipulation"
+                                title="Tap to edit quantity or portion/unit"
+                              >
                                 <span
                                   className={`font-bold truncate ${balance <= 0
                                     ? 'text-red-600'
@@ -1559,14 +1708,14 @@ export default function StockSheetPage() {
                                     of {formatQuantityWithUnit(row.openingQuantity, row.unit)}
                                   </span>
                                 )}
-                              </div>
+                              </button>
                             );
                           })()}
                         </td>
 
                         {/* Frozen Date (d/m/yy) */}
                         <td
-                          className={`sticky left-[172px] sm:left-[248px] z-10 ${rowBg} w-[64px] min-w-[64px] max-w-[64px] sm:w-[78px] sm:min-w-[78px] sm:max-w-[78px] px-1 sm:px-1.5 py-2 text-center font-medium text-[11px] sm:text-xs text-slate-800 border-b border-r-2 border-slate-700 shadow-[4px_0_8px_-4px_rgba(15,23,42,0.18)] whitespace-nowrap`}
+                          className={`sticky left-[186px] sm:left-[272px] z-10 ${rowBg} w-[62px] min-w-[62px] max-w-[62px] sm:w-[78px] sm:min-w-[78px] sm:max-w-[78px] px-1 sm:px-1.5 py-2 text-center font-medium text-[11px] sm:text-xs text-slate-800 border-b border-r-2 border-slate-700 shadow-[4px_0_8px_-4px_rgba(15,23,42,0.18)] whitespace-nowrap`}
                         >
                           {editingDateRowId === row._id ? (
                             <input
@@ -1621,111 +1770,168 @@ export default function StockSheetPage() {
                           )}
                         </td>
 
-                        {/* Day cells 1..daysInMonth (direct Excel-like inputs) */}
-                        {monthDays.map((day) => {
-                          const status = getDayCellStatus(
-                            row.monthKey,
-                            day,
-                            row.receivedDate,
-                            todayStr
-                          );
-                          const display = getDayCellDisplay(row, day);
-                          const cellKey = `${row._id}:${day}`;
-                          const isEditing =
-                            editingCell?.rowId === row._id && editingCell?.day === day;
-                          const isSaving = savingCellKeys.has(cellKey);
-                          const isUnsaved = unsavedKeys.has(cellKey);
-                          const isToday = todayDayNum === day;
-                          const isUsedCell = Boolean(display && display !== '-');
-
-                          return (
+                            {/* Frozen Date (d/m/yy) */}
                             <td
-                              key={day}
-                              className={`w-11 min-w-[44px] sm:w-10 sm:min-w-[40px] h-10 sm:h-9 p-0 text-center border-b border-r border-slate-300 transition-colors ${isEditing
-                                ? 'ring-2 ring-inset ring-[#C0181A] bg-white'
-                                : isUnsaved
-                                  ? 'ring-1 ring-inset ring-amber-500 bg-amber-50/80'
-                                  : isUsedCell
-                                    ? 'bg-[#FFE4E6]'
-                                    : isToday
-                                      ? 'bg-amber-50/70'
-                                      : status !== 'editable'
-                                        ? 'bg-slate-100/50'
-                                        : 'hover:bg-amber-50/50'
-                                }`}
+                              className={`sticky left-[172px] sm:left-[248px] z-10 ${rowBg} w-[64px] min-w-[64px] max-w-[64px] sm:w-[78px] sm:min-w-[78px] sm:max-w-[78px] px-1 sm:px-1.5 py-2 text-center font-medium text-[11px] sm:text-xs text-slate-800 border-b border-r-2 border-slate-700 shadow-[4px_0_8px_-4px_rgba(15,23,42,0.18)] whitespace-nowrap`}
                             >
-                              <input
-                                ref={(el) => {
-                                  cellInputRefs.current[cellKey] = el;
-                                }}
-                                type="text"
-                                inputMode="decimal"
-                                value={isEditing ? cellDraft : display}
-                                onFocus={(e) => {
-                                  startEditCell(row, day);
-                                  e.currentTarget.select();
-                                }}
-                                onChange={(e) => setCellDraft(e.target.value)}
-                                onBlur={() => {
-                                  if (skipBlurCellKeyRef.current === cellKey) {
-                                    skipBlurCellKeyRef.current = null;
-                                    return;
-                                  }
-                                  void commitCellEdit(undefined, { rowId: row._id, day });
-                                }}
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter' || e.key === 'ArrowRight') {
-                                    e.preventDefault();
-                                    void commitCellEdit(undefined, { rowId: row._id, day }, true);
-                                    const nextDay = day + 1;
-                                    if (nextDay <= daysInMonth) {
-                                      cellInputRefs.current[`${row._id}:${nextDay}`]?.focus();
-                                    } else {
-                                      e.currentTarget.blur();
+                              {editingDateRowId === row._id ? (
+                                <input
+                                  type="text"
+                                  defaultValue={formatDateInputDDMMYYYY(row.receivedDate)}
+                                  placeholder="dd/mm/yyyy"
+                                  autoFocus
+                                  onBlur={(e) => void handleUpdateRowDate(row._id, e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      void handleUpdateRowDate(
+                                        row._id,
+                                        (e.target as HTMLInputElement).value
+                                      );
+                                    } else if (e.key === 'Escape') {
+                                      setEditingDateRowId(null);
                                     }
-                                  } else if (e.key === 'ArrowLeft') {
-                                    e.preventDefault();
-                                    void commitCellEdit(undefined, { rowId: row._id, day }, true);
-                                    const prevDay = day - 1;
-                                    if (prevDay >= 1) {
-                                      cellInputRefs.current[`${row._id}:${prevDay}`]?.focus();
+                                  }}
+                                  className="w-[58px] sm:w-[70px] text-center text-[10px] font-semibold border border-[#C0181A] rounded px-0.5 py-0.5 bg-white outline-none"
+                                />
+                              ) : (
+                                <div className="inline-flex items-center justify-center gap-0.5 sm:gap-1">
+                                  <span
+                                    title={
+                                      row.deliveries && row.deliveries.length > 1
+                                        ? `Stock-in log: ${row.deliveries
+                                          .map(
+                                            (d) =>
+                                              `${formatReceiptDate(d.receivedDate)} (+${formatQuantityWithUnit(d.quantity, row.unit)})`
+                                          )
+                                          .join(', ')}`
+                                        : formatReceiptDate(row.receivedDate)
                                     }
-                                  } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-                                    e.preventDefault();
-                                    void commitCellEdit(undefined, { rowId: row._id, day }, true);
-                                    const currentIdx = orderedRowIndexMap.get(row._id) ?? -1;
-                                    const targetRow =
-                                      orderedVisibleRows[
-                                        currentIdx + (e.key === 'ArrowDown' ? 1 : -1)
-                                      ];
-                                    if (targetRow) {
-                                      cellInputRefs.current[`${targetRow._id}:${day}`]?.focus();
-                                    }
-                                  } else if (e.key === 'Escape') {
-                                    skipBlurCellKeyRef.current = cellKey;
-                                    setEditingCell(null);
-                                    e.currentTarget.blur();
-                                  }
-                                }}
-                                aria-label={`${row.itemName} day ${day} usage`}
-                                title={
-                                  isUsedCell
-                                    ? `Used ${formatQuantityWithUnit(Number(display), row.unit)} of ${row.itemName} on day ${day}`
-                                    : `Click to enter ${row.itemName} usage on day ${day} (- for 0)`
-                                }
-                                className={`w-full h-full text-center text-xs bg-transparent outline-none cursor-cell ${isEditing
-                                  ? 'font-bold text-slate-900'
-                                  : isUsedCell
-                                    ? 'font-black text-[#9F1215]'
-                                    : display === '-'
-                                      ? 'font-semibold text-slate-400'
-                                      : 'text-slate-900'
-                                  } ${isSaving ? 'opacity-50' : ''}`}
-                              />
+                                  >
+                                    {formatReceiptDate(row.receivedDate)}
+                                  </span>
+                                  {row.deliveries && row.deliveries.length > 1 && (
+                                    <span className="text-[9px] font-black px-1 rounded bg-amber-100 text-amber-900">
+                                      +{row.deliveries.length - 1}
+                                    </span>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingDateRowId(row._id)}
+                                    className="opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 text-slate-400 hover:text-slate-700 cursor-pointer touch-manipulation"
+                                    title="Edit receipt date"
+                                    aria-label={`Edit receipt date for ${row.itemName}`}
+                                  >
+                                    <Pencil className="w-2.5 h-2.5" />
+                                  </button>
+                                </div>
+                              )}
                             </td>
-                          );
-                        })}
-                      </tr>
+
+                            {/* Day cells 1..daysInMonth (direct Excel-like inputs) */}
+                            {monthDays.map((day) => {
+                              const status = getDayCellStatus(
+                                row.monthKey,
+                                day,
+                                row.receivedDate,
+                                todayStr
+                              );
+                              const display = getDayCellDisplay(row, day);
+                              const cellKey = `${row._id}:${day}`;
+                              const isEditing =
+                                editingCell?.rowId === row._id && editingCell?.day === day;
+                              const isSaving = savingCellKeys.has(cellKey);
+                              const isUnsaved = unsavedKeys.has(cellKey);
+                              const isToday = todayDayNum === day;
+                              const isUsedCell = Boolean(display && display !== '-');
+
+                              return (
+                                <td
+                                  key={day}
+                                  className={`w-11 min-w-[44px] sm:w-10 sm:min-w-[40px] h-10 sm:h-9 p-0 text-center border-b border-r border-slate-300 transition-colors ${isEditing
+                                    ? 'ring-2 ring-inset ring-[#C0181A] bg-white'
+                                    : isUnsaved
+                                      ? 'ring-1 ring-inset ring-amber-500 bg-amber-50/80'
+                                      : isUsedCell
+                                        ? 'bg-[#FFE4E6]'
+                                        : isToday
+                                          ? 'bg-amber-50/70'
+                                          : status !== 'editable'
+                                            ? 'bg-slate-100/50'
+                                            : 'hover:bg-amber-50/50'
+                                    }`}
+                                >
+                                  <input
+                                    ref={(el) => {
+                                      cellInputRefs.current[cellKey] = el;
+                                    }}
+                                    type="text"
+                                    inputMode="decimal"
+                                    value={isEditing ? cellDraft : display}
+                                    onFocus={(e) => {
+                                      startEditCell(row, day);
+                                      e.currentTarget.select();
+                                    }}
+                                    onChange={(e) => setCellDraft(e.target.value)}
+                                    onBlur={() => {
+                                      if (skipBlurCellKeyRef.current === cellKey) {
+                                        skipBlurCellKeyRef.current = null;
+                                        return;
+                                      }
+                                      void commitCellEdit(undefined, { rowId: row._id, day });
+                                    }}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter' || e.key === 'ArrowRight') {
+                                        e.preventDefault();
+                                        void commitCellEdit(undefined, { rowId: row._id, day }, true);
+                                        const nextDay = day + 1;
+                                        if (nextDay <= daysInMonth) {
+                                          cellInputRefs.current[`${row._id}:${nextDay}`]?.focus();
+                                        } else {
+                                          e.currentTarget.blur();
+                                        }
+                                      } else if (e.key === 'ArrowLeft') {
+                                        e.preventDefault();
+                                        void commitCellEdit(undefined, { rowId: row._id, day }, true);
+                                        const prevDay = day - 1;
+                                        if (prevDay >= 1) {
+                                          cellInputRefs.current[`${row._id}:${prevDay}`]?.focus();
+                                        }
+                                      } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                                        e.preventDefault();
+                                        void commitCellEdit(undefined, { rowId: row._id, day }, true);
+                                        const currentIdx = orderedRowIndexMap.get(row._id) ?? -1;
+                                        const targetRow =
+                                          orderedVisibleRows[
+                                          currentIdx + (e.key === 'ArrowDown' ? 1 : -1)
+                                          ];
+                                        if (targetRow) {
+                                          cellInputRefs.current[`${targetRow._id}:${day}`]?.focus();
+                                        }
+                                      } else if (e.key === 'Escape') {
+                                        skipBlurCellKeyRef.current = cellKey;
+                                        setEditingCell(null);
+                                        e.currentTarget.blur();
+                                      }
+                                    }}
+                                    aria-label={`${row.itemName} day ${day} usage`}
+                                    title={
+                                      isUsedCell
+                                        ? `Used ${formatQuantityWithUnit(Number(display), row.unit)} of ${row.itemName} on day ${day}`
+                                        : `Click to enter ${row.itemName} usage on day ${day} (- for 0)`
+                                    }
+                                    className={`w-full h-full text-center text-xs bg-transparent outline-none cursor-cell ${isEditing
+                                      ? 'font-bold text-slate-900'
+                                      : isUsedCell
+                                        ? 'font-black text-[#9F1215]'
+                                        : display === '-'
+                                          ? 'font-semibold text-slate-400'
+                                          : 'text-slate-900'
+                                      } ${isSaving ? 'opacity-50' : ''}`}
+                                  />
+                                </td>
+                              );
+                            })}
+                          </tr>
                         );
                       })}
                     </React.Fragment>
@@ -1764,7 +1970,7 @@ export default function StockSheetPage() {
               <div key={`summary-cat-${catGroup.category}`} className="flex flex-col gap-2.5">
                 <div className="flex items-center gap-2">
                   <span
-                    className={`text-[11px] font-black uppercase tracking-wider px-2.5 py-0.5 rounded-lg border ${CATEGORY_BADGE_STYLES[catGroup.category]}`}
+                    className={`text-[11px] font-black uppercase tracking-wider px-2.5 py-0.5 rounded-lg border ${getCategoryBadgeStyle(catGroup.category)}`}
                   >
                     {catGroup.category}
                   </span>
@@ -1776,6 +1982,10 @@ export default function StockSheetPage() {
                 <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
                   {catGroup.items.map((item) => {
                     const isEditingThreshold = editingThresholdKey === item.key;
+                    const primaryBatchRow = rows.find(
+                      (r) => r._id === item.batches[item.batches.length - 1]?.rowId
+                    );
+                    const isAddingInlineTag = inlineTagItemKey === item.key;
                     return (
                       <div
                         key={`item-sum-${item.key}`}
@@ -1787,202 +1997,286 @@ export default function StockSheetPage() {
                           }`}
                       >
                         {/* Card Header */}
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <h3 className="font-black text-sm text-gray-900 truncate">
-                                {item.itemName}
-                              </h3>
-                              <select
-                                value={item.category}
-                                onChange={(e) =>
-                                  void handleChangeItemCategory(
-                                    item.itemName,
-                                    item.unit,
-                                    e.target.value as StockCategory
-                                  )
-                                }
-                                aria-label={`Category tag for ${item.itemName}`}
-                                title="Change category tag"
-                                className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full border outline-none cursor-pointer ${CATEGORY_BADGE_STYLES[item.category]}`}
-                              >
-                                {STOCK_CATEGORIES.map((c) => (
-                                  <option key={c} value={c}>
-                                    {c}
-                                  </option>
-                                ))}
-                              </select>
-                              <span
-                                className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full ${item.status === 'out'
-                                  ? 'bg-red-100 text-red-800'
-                                  : item.status === 'low'
-                                    ? 'bg-amber-100 text-amber-900'
-                                    : 'bg-emerald-100 text-emerald-800'
-                                  }`}
-                              >
-                                {item.status === 'out'
-                                  ? 'Out of Stock'
-                                  : item.status === 'low'
-                                    ? 'Refill Soon'
-                                    : 'Healthy'}
-                              </span>
-                            </div>
-
-                            <p className="text-[11px] text-gray-500 font-medium mt-1">
-                              {item.avgDailyUsage > 0 ? (
-                                <>
-                                  Avg <strong>{formatQuantityWithUnit(item.avgDailyUsage, item.unit)}</strong>/day
-                                  {item.estimatedDaysLeft !== null && (
-                                    <>
-                                      {' '}•{' '}
-                                      <strong>~{item.estimatedDaysLeft} days</strong> left
-                                      {item.estimatedRefillDate ? ` (Refill by ${item.estimatedRefillDate})` : ''}
-                                    </>
+                        <div className="flex flex-col gap-2.5">
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <h3 className="font-black text-sm text-gray-900 truncate">
+                                  {item.itemName}
+                                </h3>
+                                <select
+                                  value={item.category}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    if (val === '__custom__') {
+                                      setInlineTagItemKey(item.key);
+                                      setInlineTagDraft('');
+                                      return;
+                                    }
+                                    void handleChangeItemCategory(
+                                      item.itemName,
+                                      item.unit,
+                                      val as StockCategory
+                                    );
+                                  }}
+                                  aria-label={`Category tag for ${item.itemName}`}
+                                  title="Change category tag"
+                                  className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full border outline-none cursor-pointer ${getCategoryBadgeStyle(item.category)}`}
+                                >
+                                  {Array.from(new Set([...availableCategories, item.category])).map(
+                                    (c) => (
+                                      <option key={c} value={c}>
+                                        {c}
+                                      </option>
+                                    )
                                   )}
-                                </>
-                              ) : (
-                                'No usage logged yet this month'
+                                  <option value="__custom__">+ Custom tag...</option>
+                                </select>
+                                <span
+                                  className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full ${item.status === 'out'
+                                    ? 'bg-red-100 text-red-800'
+                                    : item.status === 'low'
+                                      ? 'bg-amber-100 text-amber-900'
+                                      : 'bg-emerald-100 text-emerald-800'
+                                    }`}
+                                >
+                                  {item.status === 'out'
+                                    ? 'Out of Stock'
+                                    : item.status === 'low'
+                                      ? 'Refill Soon'
+                                      : 'Healthy'}
+                                </span>
+                              </div>
+
+                              {isAddingInlineTag && (
+                                <div className="flex items-center gap-1.5 mt-2 flex-wrap">
+                                  <input
+                                    type="text"
+                                    value={inlineTagDraft}
+                                    onChange={(e) => setInlineTagDraft(e.target.value)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') {
+                                        e.preventDefault();
+                                        const tag = inlineTagDraft.trim();
+                                        if (tag) {
+                                          setInlineTagItemKey(null);
+                                          void handleChangeItemCategory(
+                                            item.itemName,
+                                            item.unit,
+                                            tag
+                                          );
+                                        }
+                                      } else if (e.key === 'Escape') {
+                                        setInlineTagItemKey(null);
+                                      }
+                                    }}
+                                    placeholder="New tag (e.g. Dairy)"
+                                    autoFocus
+                                    className="px-2 py-1 text-[11px] font-semibold bg-white border border-gray-300 rounded-lg outline-none focus:border-[#C0181A] w-36"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const tag = inlineTagDraft.trim();
+                                      if (!tag) return;
+                                      setInlineTagItemKey(null);
+                                      void handleChangeItemCategory(item.itemName, item.unit, tag);
+                                    }}
+                                    className="px-2.5 py-1 text-[11px] font-bold bg-gray-900 text-white rounded-lg cursor-pointer touch-manipulation"
+                                  >
+                                    Save Tag
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setInlineTagItemKey(null)}
+                                    className="px-2 py-1 text-[11px] font-semibold text-gray-500 cursor-pointer touch-manipulation"
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
                               )}
-                            </p>
+
+                              <p className="text-[11px] text-gray-500 font-medium mt-1">
+                                {item.avgDailyUsage > 0 ? (
+                                  <>
+                                    Avg <strong>{formatQuantityWithUnit(item.avgDailyUsage, item.unit)}</strong>/day
+                                    {item.estimatedDaysLeft !== null && (
+                                      <>
+                                        {' '}•{' '}
+                                        <strong>~{item.estimatedDaysLeft} days</strong> left
+                                        {item.estimatedRefillDate ? ` (Refill by ${item.estimatedRefillDate})` : ''}
+                                      </>
+                                    )}
+                                  </>
+                                ) : (
+                                  'No usage logged yet this month'
+                                )}
+                              </p>
+                            </div>
                           </div>
 
-                          <button
-                            type="button"
-                            onClick={() =>
-                              openRestockModal(
-                                item.itemName,
-                                item.unit,
-                                item.lowStockThreshold,
-                                item.category
-                              )
-                            }
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-gray-900 hover:bg-[#C0181A] text-white text-[11px] font-bold rounded-xl transition-colors cursor-pointer shrink-0"
-                            title={`Add new delivery row for ${item.itemName}`}
-                          >
-                            <PackagePlus className="w-3.5 h-3.5" />
-                            <span>Restock</span>
-                          </button>
+                          {/* Touch-friendly Edit / Restock / Delete bar for all screens */}
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {primaryBatchRow && (
+                              <button
+                                type="button"
+                                onClick={() => openEditRowModal(primaryBatchRow)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-white hover:bg-gray-100 text-gray-800 border border-gray-200 text-[11px] font-bold rounded-xl transition-colors cursor-pointer touch-manipulation"
+                                title={`Edit ${item.itemName} (name, portion/unit, quantity, tags, date)`}
+                              >
+                                <Pencil className="w-3 h-3" />
+                                <span>Edit</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                openRestockModal(
+                                  item.itemName,
+                                  item.unit,
+                                  item.lowStockThreshold,
+                                  item.category
+                                )
+                              }
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-gray-900 hover:bg-[#C0181A] text-white text-[11px] font-bold rounded-xl transition-colors cursor-pointer touch-manipulation"
+                              title={`Add new delivery for ${item.itemName}`}
+                            >
+                              <PackagePlus className="w-3.5 h-3.5" />
+                              <span>Restock</span>
+                            </button>
+                            {primaryBatchRow && (
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteRow(primaryBatchRow)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-white hover:bg-red-50 text-red-600 border border-red-200 text-[11px] font-bold rounded-xl transition-colors cursor-pointer touch-manipulation ml-auto"
+                                title={`Delete ${item.itemName}`}
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                <span>Delete</span>
+                              </button>
+                            )}
+                          </div>
                         </div>
 
-                  {/* Totals Strip */}
-                  <div className="grid grid-cols-3 gap-2 bg-white border border-gray-200 rounded-xl p-2.5 text-center">
-                    <div>
-                      <span className="text-[10px] font-bold text-gray-400 uppercase block">
-                        Received
-                      </span>
-                      <span className="text-xs font-extrabold text-gray-900">
-                        {formatQuantityWithUnit(item.totalReceived, item.unit)}
-                      </span>
-                    </div>
-                    <div className="border-x border-gray-100">
-                      <span className="text-[10px] font-bold text-gray-400 uppercase block">
-                        Total Used
-                      </span>
-                      <span className="text-xs font-extrabold text-gray-900">
-                        {formatQuantityWithUnit(item.totalUsed, item.unit)}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-[10px] font-bold text-gray-400 uppercase block">
-                        Balance
-                      </span>
-                      <span
-                        className={`text-xs font-black ${item.totalBalance <= 0
-                          ? 'text-red-600'
-                          : item.status === 'low'
-                            ? 'text-amber-700'
-                            : 'text-emerald-700'
-                          }`}
-                      >
-                        {formatQuantityWithUnit(item.totalBalance, item.unit)}
-                      </span>
-                    </div>
-                  </div>
+                        {/* Totals Strip */}
+                        <div className="grid grid-cols-3 gap-2 bg-white border border-gray-200 rounded-xl p-2.5 text-center">
+                          <div>
+                            <span className="text-[10px] font-bold text-gray-400 uppercase block">
+                              Received
+                            </span>
+                            <span className="text-xs font-extrabold text-gray-900">
+                              {formatQuantityWithUnit(item.totalReceived, item.unit)}
+                            </span>
+                          </div>
+                          <div className="border-x border-gray-100">
+                            <span className="text-[10px] font-bold text-gray-400 uppercase block">
+                              Total Used
+                            </span>
+                            <span className="text-xs font-extrabold text-gray-900">
+                              {formatQuantityWithUnit(item.totalUsed, item.unit)}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-[10px] font-bold text-gray-400 uppercase block">
+                              Balance
+                            </span>
+                            <span
+                              className={`text-xs font-black ${item.totalBalance <= 0
+                                ? 'text-red-600'
+                                : item.status === 'low'
+                                  ? 'text-amber-700'
+                                  : 'text-emerald-700'
+                                }`}
+                            >
+                              {formatQuantityWithUnit(item.totalBalance, item.unit)}
+                            </span>
+                          </div>
+                        </div>
 
-                  {/* Delivery Log History */}
-                  <div className="flex flex-col gap-1">
-                    <span className="text-[10px] font-bold uppercase tracking-wider text-gray-400">
-                      Stock-In Log ({item.deliveryLog.length})
-                    </span>
-                    <div className="flex flex-col gap-1">
-                      {item.deliveryLog.map((d) => (
-                        <div
-                          key={d.key}
-                          className="flex items-center justify-between text-[11px] bg-white border border-gray-100 rounded-lg px-2.5 py-1.5"
-                        >
-                          <span className="font-bold text-gray-900">{d.formattedDate}</span>
-                          <span className="font-bold text-emerald-700">
-                            +{formatQuantityWithUnit(d.quantity, item.unit)}
+                        {/* Delivery Log History */}
+                        <div className="flex flex-col gap-1">
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-gray-400">
+                            Stock-In Log ({item.deliveryLog.length})
                           </span>
+                          <div className="flex flex-col gap-1">
+                            {item.deliveryLog.map((d) => (
+                              <div
+                                key={d.key}
+                                className="flex items-center justify-between text-[11px] bg-white border border-gray-100 rounded-lg px-2.5 py-1.5"
+                              >
+                                <span className="font-bold text-gray-900">{d.formattedDate}</span>
+                                <span className="font-bold text-emerald-700">
+                                  +{formatQuantityWithUnit(d.quantity, item.unit)}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
                         </div>
-                      ))}
-                    </div>
-                  </div>
 
-                  {/* Low-stock Alert Threshold Control */}
-                  <div className="flex items-center justify-between pt-1 border-t border-gray-200/70 text-[11px]">
-                    {isEditingThreshold ? (
-                      <div className="flex flex-wrap items-center gap-1.5 w-full">
-                        <span className="text-gray-600 font-semibold">Alert below:</span>
-                        <input
-                          type="number"
-                          step="any"
-                          min="0"
-                          autoFocus
-                          value={thresholdDraft}
-                          onChange={(e) => setThresholdDraft(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') {
-                              e.preventDefault();
-                              void handleSaveThreshold(item.itemName, item.unit);
-                            } else if (e.key === 'Escape') {
-                              setEditingThresholdKey(null);
-                            }
-                          }}
-                          placeholder="e.g. 5"
-                          className="w-20 px-2 py-1 text-xs font-bold bg-white border border-gray-300 rounded-lg outline-none focus:border-[#C0181A]"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => void handleSaveThreshold(item.itemName, item.unit)}
-                          className="px-2.5 py-1 bg-gray-900 text-white font-bold rounded-lg cursor-pointer touch-manipulation"
-                        >
-                          Save
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setEditingThresholdKey(null)}
-                          className="px-2 py-1 text-gray-500 hover:text-gray-800 font-semibold cursor-pointer touch-manipulation"
-                        >
-                          Cancel
-                        </button>
+                        {/* Low-stock Alert Threshold Control */}
+                        <div className="flex items-center justify-between pt-1 border-t border-gray-200/70 text-[11px]">
+                          {isEditingThreshold ? (
+                            <div className="flex flex-wrap items-center gap-1.5 w-full">
+                              <span className="text-gray-600 font-semibold">Alert below:</span>
+                              <input
+                                type="number"
+                                step="any"
+                                min="0"
+                                autoFocus
+                                value={thresholdDraft}
+                                onChange={(e) => setThresholdDraft(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    void handleSaveThreshold(item.itemName, item.unit);
+                                  } else if (e.key === 'Escape') {
+                                    setEditingThresholdKey(null);
+                                  }
+                                }}
+                                placeholder="e.g. 5"
+                                className="w-20 px-2 py-1 text-xs font-bold bg-white border border-gray-300 rounded-lg outline-none focus:border-[#C0181A]"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => void handleSaveThreshold(item.itemName, item.unit)}
+                                className="px-2.5 py-1 bg-gray-900 text-white font-bold rounded-lg cursor-pointer touch-manipulation"
+                              >
+                                Save
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditingThresholdKey(null)}
+                                className="px-2 py-1 text-gray-500 hover:text-gray-800 font-semibold cursor-pointer touch-manipulation"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <>
+                              <span className="text-gray-500 font-medium inline-flex items-center gap-1">
+                                <Bell className="w-3 h-3 text-gray-400" />
+                                {item.lowStockThreshold !== null
+                                  ? `Alert below ${formatQuantityWithUnit(item.lowStockThreshold, item.unit)}`
+                                  : 'No custom alert (auto ≤ 3d runway)'}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingThresholdKey(item.key);
+                                  setThresholdDraft(
+                                    item.lowStockThreshold !== null ? String(item.lowStockThreshold) : ''
+                                  );
+                                }}
+                                className="text-gray-600 hover:text-[#C0181A] font-bold underline cursor-pointer"
+                              >
+                                {item.lowStockThreshold !== null ? 'Edit alert' : 'Set alert'}
+                              </button>
+                            </>
+                          )}
+                        </div>
                       </div>
-                    ) : (
-                      <>
-                        <span className="text-gray-500 font-medium inline-flex items-center gap-1">
-                          <Bell className="w-3 h-3 text-gray-400" />
-                          {item.lowStockThreshold !== null
-                            ? `Alert below ${formatQuantityWithUnit(item.lowStockThreshold, item.unit)}`
-                            : 'No custom alert (auto ≤ 3d runway)'}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditingThresholdKey(item.key);
-                            setThresholdDraft(
-                              item.lowStockThreshold !== null ? String(item.lowStockThreshold) : ''
-                            );
-                          }}
-                          className="text-gray-600 hover:text-[#C0181A] font-bold underline cursor-pointer"
-                        >
-                          {item.lowStockThreshold !== null ? 'Edit alert' : 'Set alert'}
-                        </button>
-                      </>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
+                    );
+                  })}
                 </div>
               </div>
             ))}
@@ -1990,17 +2284,23 @@ export default function StockSheetPage() {
         )}
       </div>
 
-      {/* New Delivery / Restock Modal */}
+      {/* New Delivery / Restock / Edit Stock Item Modal */}
       {showAddModal && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[1px] flex items-center justify-center p-3 sm:p-4">
           <div className="bg-white rounded-2xl border border-gray-200 shadow-2xl w-full max-w-md max-h-[90vh] overflow-y-auto p-4 sm:p-6 flex flex-col gap-4">
             <div className="flex items-center justify-between border-b border-gray-100 pb-3">
               <div>
                 <h3 className="text-base font-black text-gray-900">
-                  {isRestockMode ? `Restock ${newItemName}` : 'New Stock Delivery'}
+                  {modalMode === 'edit'
+                    ? `Edit ${newItemName || 'Stock Item'}`
+                    : modalMode === 'restock'
+                      ? `Restock ${newItemName}`
+                      : 'New Stock Delivery'}
                 </h3>
                 <p className="text-[11px] text-gray-500 font-medium">
-                  Adds into the same item row if already in this month, and logs the arrival date.
+                  {modalMode === 'edit'
+                    ? 'Update item name, tag, quantity, portion/unit, receipt date, or alert limit.'
+                    : 'Adds into the same item row if already in this month, and logs the arrival date.'}
                 </p>
               </div>
               <button
@@ -2013,7 +2313,7 @@ export default function StockSheetPage() {
               </button>
             </div>
 
-            <form onSubmit={handleAddDelivery} className="flex flex-col gap-3.5">
+            <form onSubmit={handleSaveStockModal} className="flex flex-col gap-3.5">
               <div className="flex flex-col gap-1">
                 <label className="text-xs font-bold text-gray-700">ITEM *</label>
                 <input
@@ -2037,7 +2337,7 @@ export default function StockSheetPage() {
                     }
                   }}
                   required
-                  autoFocus={!isRestockMode}
+                  autoFocus={modalMode === 'add'}
                   className="w-full text-sm font-semibold px-3 py-2.5 bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:border-[#C0181A] outline-none"
                 />
                 <datalist id="stock-item-suggestions">
@@ -2047,11 +2347,11 @@ export default function StockSheetPage() {
                 </datalist>
               </div>
 
-              {/* Category Tag Selector Pills */}
-              <div className="flex flex-col gap-1.5">
+              {/* Category Tag Selector Pills + Custom Tag Creator */}
+              <div className="flex flex-col gap-2">
                 <label className="text-xs font-bold text-gray-700">CATEGORY TAG *</label>
                 <div className="flex flex-wrap gap-1.5">
-                  {STOCK_CATEGORIES.map((cat) => {
+                  {Array.from(new Set([...availableCategories, newCategory, 'Other'])).map((cat) => {
                     const selected = newCategory === cat;
                     return (
                       <button
@@ -2064,7 +2364,7 @@ export default function StockSheetPage() {
                         className={`px-3 py-1.5 text-xs font-bold rounded-xl border transition-all cursor-pointer touch-manipulation ${
                           selected
                             ? 'bg-gray-900 text-white border-gray-900 shadow-2xs'
-                            : `${CATEGORY_BADGE_STYLES[cat]} hover:opacity-85`
+                            : `${getCategoryBadgeStyle(cat)} hover:opacity-85`
                         }`}
                       >
                         {cat}
@@ -2072,29 +2372,59 @@ export default function StockSheetPage() {
                     );
                   })}
                 </div>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    placeholder="Add custom tag (e.g. Dairy, Frozen)..."
+                    value={customTagInput}
+                    onChange={(e) => setCustomTagInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleAddCustomTag();
+                      }
+                    }}
+                    className="flex-1 text-xs font-semibold px-3 py-2 bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:border-[#C0181A] outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleAddCustomTag}
+                    disabled={!customTagInput.trim()}
+                    className="px-3 py-2 text-xs font-bold bg-gray-900 hover:bg-[#C0181A] text-white rounded-xl transition-colors cursor-pointer disabled:opacity-40 touch-manipulation shrink-0"
+                  >
+                    + Add Tag
+                  </button>
+                </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="flex flex-col gap-1">
-                  <label className="text-xs font-bold text-gray-700">QUANTITY *</label>
+                  <label className="text-xs font-bold text-gray-700">
+                    QUANTITY *{' '}
+                    {modalMode === 'edit' && editingRowUsed > 0 && (
+                      <span className="text-[10px] font-medium text-gray-400">
+                        (Used: {editingRowUsed})
+                      </span>
+                    )}
+                  </label>
                   <input
                     type="number"
                     step="any"
-                    min="0.001"
+                    min={modalMode === 'edit' && editingRowUsed > 0 ? editingRowUsed : 0.001}
                     placeholder="e.g. 5"
                     value={newQty}
                     onChange={(e) => setNewQty(e.target.value)}
                     required
-                    autoFocus={isRestockMode}
+                    autoFocus={modalMode === 'restock'}
                     className="w-full text-sm font-semibold px-3 py-2.5 bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:border-[#C0181A] outline-none"
                   />
                 </div>
 
                 <div className="flex flex-col gap-1">
-                  <label className="text-xs font-bold text-gray-700">UNIT</label>
+                  <label className="text-xs font-bold text-gray-700">PORTION / UNIT</label>
                   <input
                     type="text"
-                    placeholder="e.g. packet"
+                    placeholder="e.g. packet, portion, 500g"
                     value={newUnit}
                     onChange={(e) => setNewUnit(e.target.value)}
                     className="w-full text-sm font-semibold px-3 py-2.5 bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:border-[#C0181A] outline-none"
@@ -2189,21 +2519,47 @@ export default function StockSheetPage() {
                 </div>
               </div>
 
-              <div className="flex items-center justify-end gap-2 pt-2 border-t border-gray-100">
-                <button
-                  type="button"
-                  onClick={() => setShowAddModal(false)}
-                  className="px-4 py-2 text-xs font-bold text-gray-600 hover:bg-gray-100 rounded-xl transition-colors cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={addingRow}
-                  className="px-5 py-2.5 text-xs font-extrabold text-white bg-[#C0181A] hover:bg-[#A01416] rounded-xl shadow-xs transition-all cursor-pointer disabled:opacity-50"
-                >
-                  {addingRow ? 'Saving...' : isRestockMode ? 'Add Restock Row' : 'Add Delivery Row'}
-                </button>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-gray-100">
+                {modalMode === 'edit' && editingRowId ? (
+                  <button
+                    type="button"
+                    disabled={addingRow}
+                    onClick={() => {
+                      const targetRow = rows.find((r) => r._id === editingRowId);
+                      if (!targetRow) return;
+                      setShowAddModal(false);
+                      void handleDeleteRow(targetRow);
+                    }}
+                    className="inline-flex items-center gap-1 px-3 py-2 text-xs font-bold text-red-600 hover:bg-red-50 border border-red-200 rounded-xl transition-colors cursor-pointer touch-manipulation"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Delete</span>
+                  </button>
+                ) : (
+                  <span />
+                )}
+                <div className="flex items-center gap-2 ml-auto">
+                  <button
+                    type="button"
+                    onClick={() => setShowAddModal(false)}
+                    className="px-4 py-2 text-xs font-bold text-gray-600 hover:bg-gray-100 rounded-xl transition-colors cursor-pointer touch-manipulation"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={addingRow}
+                    className="px-5 py-2.5 text-xs font-extrabold text-white bg-[#C0181A] hover:bg-[#A01416] rounded-xl shadow-xs transition-all cursor-pointer disabled:opacity-50 touch-manipulation"
+                  >
+                    {addingRow
+                      ? 'Saving...'
+                      : modalMode === 'edit'
+                        ? 'Save Changes'
+                        : modalMode === 'restock'
+                          ? 'Add Restock Row'
+                          : 'Add Delivery Row'}
+                  </button>
+                </div>
               </div>
             </form>
           </div>

@@ -7,6 +7,8 @@ import {
   removeOutboxEntries,
   reconcileRowsWithOutbox,
   rollbackOutboxOnRows,
+  readCustomTags,
+  saveCustomTag,
   StorageLike,
 } from './localCache';
 import { IStockSheetRow } from './types';
@@ -134,5 +136,13 @@ describe('stockSheet localCache & outbox', () => {
     );
     expect(preserved).toHaveLength(1);
     expect(preserved[0].value).toBe(9);
+  });
+
+  it('saves and deduplicates custom stock category tags in storage', () => {
+    const storage = createMemoryStorage();
+    saveCustomTag('tokyo-momos', 'Dairy', storage);
+    saveCustomTag('tokyo-momos', 'dairy', storage);
+    saveCustomTag('tokyo-momos', 'Frozen', storage);
+    expect(readCustomTags('tokyo-momos', storage)).toEqual(['Dairy', 'Frozen']);
   });
 });

@@ -1,14 +1,18 @@
-export const STOCK_CATEGORIES = [
+export const BUILTIN_STOCK_CATEGORIES = [
   'Veg',
   'Meat',
   'Chicken',
   'Sauces',
   'Packaging',
   'Spices',
+] as const;
+
+export const STOCK_CATEGORIES = [
+  ...BUILTIN_STOCK_CATEGORIES,
   'Other',
 ] as const;
 
-export type StockCategory = (typeof STOCK_CATEGORIES)[number];
+export type StockCategory = string;
 
 export interface StockDeliveryLogEntry {
   quantity: number;
@@ -87,4 +91,14 @@ export interface UpdateDayUsageInput {
   day: number;
   /** null clears the cell back to blank; 0 renders as "-"; positive numbers record usage */
   value: number | null;
+}
+
+export interface UpdateStockRowInput {
+  rowId: string;
+  itemName: string;
+  category: StockCategory;
+  openingQuantity: number;
+  unit: string;
+  receivedDate: string; // YYYY-MM-DD
+  lowStockThreshold?: number | null;
 }

@@ -6,6 +6,7 @@ import {
   addDeliveryRow,
   updateItemLowStockThreshold,
   updateItemCategory,
+  updateStockRowDetails,
 } from './service';
 import * as stockRepo from './repository';
 
@@ -254,5 +255,58 @@ describe('stockSheet service', () => {
       'Sauces',
       'packet'
     );
+  });
+
+  it('updates item name, custom tag, quantity, portion/unit, and date while enforcing used stock floor', async () => {
+    vi.mocked(stockRepo.findById).mockResolvedValue({
+      _id: '507f1f77bcf86cd799439011',
+      restaurantId,
+      monthKey: '2026-12',
+      itemName: 'Paneer',
+      category: 'Veg',
+      openingQuantity: 10,
+      unit: 'kg',
+      receivedDate: '2026-12-06',
+      dailyUsage: { '6': 4 },
+      sortOrder: 0,
+    });
+    vi.mocked(stockRepo.updateRowDetails).mockResolvedValue({
+      _id: '507f1f77bcf86cd799439011',
+      restaurantId,
+      monthKey: '2026-12',
+      itemName: 'Malai Paneer',
+      category: 'Dairy',
+      openingQuantity: 12,
+      unit: 'portion',
+      receivedDate: '2026-12-07',
+      dailyUsage: { '6': 4 },
+      lowStockThreshold: 3,
+      sortOrder: 0,
+    });
+
+    await expect(
+      updateStockRowDetails(restaurantId, {
+        rowId: '507f1f77bcf86cd799439011',
+        itemName: 'Paneer',
+        category: 'Dairy',
+        openingQuantity: 3, // < 4 used
+        unit: 'portion',
+        receivedDate: '2026-12-06',
+      })
+    ).rejects.toThrow(/less than already-used stock/i);
+
+    const updated = await updateStockRowDetails(restaurantId, {
+      rowId: '507f1f77bcf86cd799439011',
+      itemName: 'Malai Paneer',
+      category: 'Dairy',
+      openingQuantity: 12,
+      unit: 'portion',
+      receivedDate: '2026-12-07',
+      lowStockThreshold: 3,
+    });
+
+    expect(updated.category).toBe('Dairy');
+    expect(updated.unit).toBe('portion');
+    expect(updated.openingQuantity).toBe(12);
   });
 });

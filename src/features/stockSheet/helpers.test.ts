@@ -12,6 +12,7 @@ import {
   normalizeStockCategory,
   inferStockCategoryFromName,
   groupItemsByCategory,
+  getAllAvailableStockCategories,
 } from './helpers';
 import { IStockSheetRow } from './types';
 
@@ -184,10 +185,11 @@ describe('stockSheet helpers', () => {
     expect(autoSummary.status).toBe('low');
   });
 
-  it('normalizes, infers, and groups items cleanly across Veg, Meat, Chicken, Sauces, Packaging, and Spices', () => {
+  it('normalizes, infers, and groups items cleanly across built-in and custom tags', () => {
     expect(normalizeStockCategory('sauces')).toBe('Sauces');
     expect(normalizeStockCategory('CHICKEN')).toBe('Chicken');
-    expect(normalizeStockCategory('unknown')).toBe('Other');
+    expect(normalizeStockCategory('')).toBe('Other');
+    expect(normalizeStockCategory('dairy & milk')).toBe('Dairy & milk');
 
     expect(inferStockCategoryFromName('Sezwan Sauce')).toBe('Sauces');
     expect(inferStockCategoryFromName('Chicken Breast')).toBe('Chicken');
@@ -197,6 +199,7 @@ describe('stockSheet helpers', () => {
     expect(inferStockCategoryFromName('Paneer Cubes')).toBe('Veg');
 
     const grouped = groupItemsByCategory([
+      { itemName: 'Butter', category: 'Dairy' },
       { itemName: 'Oregano', category: 'Spices' },
       { itemName: 'Onion', category: 'Veg' },
       { itemName: 'Sezwan', category: 'Sauces' },
@@ -212,6 +215,11 @@ describe('stockSheet helpers', () => {
       'Sauces',
       'Packaging',
       'Spices',
+      'Dairy',
     ]);
+
+    expect(
+      getAllAvailableStockCategories([{ category: 'Frozen' }], ['Dairy', 'Veg'])
+    ).toEqual(['Veg', 'Meat', 'Chicken', 'Sauces', 'Packaging', 'Spices', 'Dairy', 'Frozen']);
   });
 });

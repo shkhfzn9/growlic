@@ -27,6 +27,44 @@ export interface StorageLike {
 
 const SNAPSHOT_PREFIX = 'growlic:stockSheet:snapshot:';
 const OUTBOX_PREFIX = 'growlic:stockSheet:outbox:';
+const CUSTOM_TAGS_PREFIX = 'growlic:stockSheet:customTags:';
+
+export function readCustomTags(
+  scope: string,
+  storage: StorageLike | null = getDefaultStorage()
+): string[] {
+  if (!storage) return [];
+  try {
+    const raw = storage.getItem(`${CUSTOM_TAGS_PREFIX}${normalizeCacheScope(scope)}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveCustomTag(
+  scope: string,
+  tag: string,
+  storage: StorageLike | null = getDefaultStorage()
+): string[] {
+  const trimmed = tag.trim().replace(/\s+/g, ' ').slice(0, 32);
+  const existing = readCustomTags(scope, storage);
+  if (!trimmed) return existing;
+  const exists = existing.some((t) => t.toLowerCase() === trimmed.toLowerCase());
+  const next = exists ? existing : [...existing, trimmed];
+  if (storage) {
+    try {
+      storage.setItem(`${CUSTOM_TAGS_PREFIX}${normalizeCacheScope(scope)}`, JSON.stringify(next));
+    } catch {
+      // Ignore storage errors
+    }
+  }
+  return next;
+}
 
 function getDefaultStorage(): StorageLike | null {
   if (typeof window === 'undefined') return null;

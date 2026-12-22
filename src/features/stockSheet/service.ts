@@ -5,6 +5,7 @@ import {
   StockSheetMonthData,
   AddDeliveryRowInput,
   UpdateDayUsageInput,
+  UpdateStockRowInput,
 } from './types';
 import {
   getDaysInMonth,
@@ -380,6 +381,89 @@ export async function updateRowReceivedDate(
   const updated = await stockRepo.updateReceivedDate(restaurantId, rowId, receivedDate);
   if (!updated) {
     throw new NotFoundError('Failed to update receipt date');
+  }
+  return updated;
+}
+
+export async function updateStockRowDetails(
+  restaurantId: string,
+  input: UpdateStockRowInput
+): Promise<IStockSheetRow> {
+  if (!restaurantId) throw new ValidationError('Restaurant ID is required');
+  const existing = await stockRepo.findById(restaurantId, input.rowId);
+  if (!existing) {
+    throw new NotFoundError('Stock sheet row not found');
+  }
+
+  const itemName = (input.itemName || '').trim();
+  if (!itemName) {
+    throw new ValidationError('Item name is required');
+  }
+
+  const cleanQty = roundQty(Number(input.openingQuantity));
+  if (Number.isNaN(cleanQty) || cleanQty <= 0) {
+    throw new ValidationError('Quantity must be greater than 0');
+  }
+
+  const { totalUsed } = calculateRowUsageAndBalance(existing);
+  if (cleanQty < totalUsed) {
+    throw new ValidationError(
+      `Quantity cannot be less than already-used stock (${totalUsed}${existing.unit ? ` ${existing.unit}` : ''}).`
+    );
+  }
+
+  if (!input.receivedDate || !/^\d{4}-\d{2}-\d{2}$/.test(input.receivedDate)) {
+    throw new ValidationError('Valid receipt date is required');
+  }
+  const rowMonthEnd = `${existing.monthKey}-${String(getDaysInMonth(existing.monthKey)).padStart(2, '0')}`;
+  if (input.receivedDate > rowMonthEnd) {
+    throw new ValidationError('Receipt date cannot be after the selected month');
+  }
+
+  const cleanUnit = (input.unit || '').trim();
+  const cleanCategory = normalizeStockCategory(input.category);
+  const cleanThreshold =
+    input.lowStockThreshold !== undefined &&
+    input.lowStockThreshold !== null &&
+    !Number.isNaN(Number(input.lowStockThreshold))
+      ? roundQty(Math.max(0, Number(input.lowStockThreshold)))
+      : null;
+
+  // Keep Stock-In Log quantities synchronized with openingQuantity
+  const existingDeliveries =
+    existing.deliveries && existing.deliveries.length > 0
+      ? existing.deliveries.map((d) => ({ ...d }))
+      : [{ quantity: existing.openingQuantity, receivedDate: existing.receivedDate }];
+
+  let nextDeliveries = existingDeliveries;
+  if (existingDeliveries.length <= 1) {
+    nextDeliveries = [{ quantity: cleanQty, receivedDate: input.receivedDate }];
+  } else if (cleanQty !== roundQty(existing.openingQuantity)) {
+    const delta = roundQty(cleanQty - existing.openingQuantity);
+    const lastIdx = existingDeliveries.length - 1;
+    const adjustedLastQty = roundQty(existingDeliveries[lastIdx].quantity + delta);
+    if (adjustedLastQty > 0) {
+      nextDeliveries[lastIdx] = {
+        ...existingDeliveries[lastIdx],
+        quantity: adjustedLastQty,
+        receivedDate: input.receivedDate,
+      };
+    } else {
+      nextDeliveries = [{ quantity: cleanQty, receivedDate: input.receivedDate }];
+    }
+  }
+
+  const updated = await stockRepo.updateRowDetails(restaurantId, input.rowId, {
+    itemName,
+    category: cleanCategory,
+    openingQuantity: cleanQty,
+    unit: cleanUnit,
+    receivedDate: input.receivedDate,
+    deliveries: nextDeliveries,
+    lowStockThreshold: cleanThreshold,
+  });
+  if (!updated) {
+    throw new NotFoundError('Failed to update stock sheet row');
   }
   return updated;
 }

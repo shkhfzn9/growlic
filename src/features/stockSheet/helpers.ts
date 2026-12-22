@@ -1,13 +1,21 @@
 import {
+  BUILTIN_STOCK_CATEGORIES,
   IStockSheetRow,
   ItemStockHealthSummary,
   STOCK_CATEGORIES,
   StockCategory,
 } from './types';
 
+function formatCustomTagLabel(raw: string): string {
+  const collapsed = raw.trim().replace(/\s+/g, ' ').slice(0, 32);
+  if (!collapsed) return 'Other';
+  return collapsed.charAt(0).toUpperCase() + collapsed.slice(1);
+}
+
 export function normalizeStockCategory(input?: string | null): StockCategory {
-  const cleaned = (input || '').trim().toLowerCase();
-  if (!cleaned) return 'Other';
+  const collapsed = (input || '').trim().replace(/\s+/g, ' ');
+  const cleaned = collapsed.toLowerCase();
+  if (!cleaned || cleaned === 'other') return 'Other';
   if (cleaned === 'veg' || cleaned === 'vegetable' || cleaned === 'vegetables') return 'Veg';
   if (cleaned === 'meat' || cleaned === 'mutton') return 'Meat';
   if (cleaned === 'chicken') return 'Chicken';
@@ -15,7 +23,7 @@ export function normalizeStockCategory(input?: string | null): StockCategory {
   if (cleaned === 'packaging' || cleaned === 'pack' || cleaned === 'packing') return 'Packaging';
   if (cleaned === 'spice' || cleaned === 'spices' || cleaned === 'masala') return 'Spices';
   const exact = STOCK_CATEGORIES.find((c) => c.toLowerCase() === cleaned);
-  return exact || 'Other';
+  return exact || formatCustomTagLabel(collapsed);
 }
 
 export function inferStockCategoryFromName(itemName: string): StockCategory | null {
@@ -62,17 +70,67 @@ export function groupItemsByCategory<T extends { category?: StockCategory | stri
   items: T[]
 ): Array<{ category: StockCategory; items: T[] }> {
   const map = new Map<StockCategory, T[]>();
-  for (const cat of STOCK_CATEGORIES) {
-    map.set(cat, []);
-  }
+  const customCategories: string[] = [];
+
   for (const item of items) {
     const cat = normalizeStockCategory(item.category);
-    map.get(cat)!.push(item);
+    let list = map.get(cat);
+    if (!list) {
+      list = [];
+      map.set(cat, list);
+      if (
+        !BUILTIN_STOCK_CATEGORIES.includes(cat as (typeof BUILTIN_STOCK_CATEGORIES)[number]) &&
+        cat !== 'Other'
+      ) {
+        customCategories.push(cat);
+      }
+    }
+    list.push(item);
   }
-  return STOCK_CATEGORIES.map((category) => ({
-    category,
-    items: map.get(category) || [],
-  })).filter((g) => g.items.length > 0);
+
+  customCategories.sort((a, b) => a.localeCompare(b));
+
+  const orderedKeys: StockCategory[] = [
+    ...BUILTIN_STOCK_CATEGORIES,
+    ...customCategories,
+    'Other',
+  ];
+
+  return orderedKeys
+    .filter((category) => (map.get(category)?.length ?? 0) > 0)
+    .map((category) => ({
+      category,
+      items: map.get(category)!,
+    }));
+}
+
+export function getAllAvailableStockCategories(
+  rows: Array<{ category?: string }>,
+  savedCustomTags: string[] = []
+): StockCategory[] {
+  const customSet = new Set<string>();
+  let hasOther = false;
+
+  const inspect = (raw?: string) => {
+    const cat = normalizeStockCategory(raw);
+    if (cat === 'Other') {
+      hasOther = true;
+    } else if (
+      !BUILTIN_STOCK_CATEGORIES.includes(cat as (typeof BUILTIN_STOCK_CATEGORIES)[number])
+    ) {
+      customSet.add(cat);
+    }
+  };
+
+  savedCustomTags.forEach((tag) => inspect(tag));
+  rows.forEach((r) => {
+    if (r.category) inspect(r.category);
+  });
+
+  const sortedCustom = Array.from(customSet).sort((a, b) => a.localeCompare(b));
+  return hasOther
+    ? [...BUILTIN_STOCK_CATEGORIES, ...sortedCustom, 'Other']
+    : [...BUILTIN_STOCK_CATEGORIES, ...sortedCustom];
 }
 
 export function roundQty(val: number): number {

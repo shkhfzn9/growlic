@@ -347,6 +347,39 @@ export async function updateReceivedDate(
   return doc ? normalizeStockSheetRow(doc) : null;
 }
 
+export async function updateRowDetails(
+  restaurantId: string,
+  rowId: string,
+  payload: {
+    itemName: string;
+    category: StockCategory;
+    openingQuantity: number;
+    unit: string;
+    receivedDate: string;
+    deliveries: StockDeliveryLogEntry[];
+    lowStockThreshold: number | null;
+  }
+): Promise<IStockSheetRow | null> {
+  await dbConnect();
+  if (!rowId || !/^[0-9a-fA-F]{24}$/.test(rowId)) return null;
+  const doc = await StockSheetRow.findOneAndUpdate(
+    { _id: rowId, restaurantId: sanitizeTenantId(restaurantId) },
+    {
+      $set: {
+        itemName: payload.itemName.trim(),
+        category: normalizeStockCategory(payload.category),
+        openingQuantity: payload.openingQuantity,
+        unit: (payload.unit || '').trim(),
+        receivedDate: payload.receivedDate,
+        deliveries: payload.deliveries,
+        lowStockThreshold: payload.lowStockThreshold,
+      },
+    },
+    { returnDocument: 'after' }
+  ).lean();
+  return doc ? normalizeStockSheetRow(doc) : null;
+}
+
 export async function deleteRow(restaurantId: string, rowId: string): Promise<boolean> {
   await dbConnect();
   if (!rowId || !/^[0-9a-fA-F]{24}$/.test(rowId)) return false;
