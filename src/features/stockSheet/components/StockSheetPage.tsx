@@ -1438,11 +1438,10 @@ export default function StockSheetPage() {
                   key={cat}
                   type="button"
                   onClick={() => setCategoryFilter(cat)}
-                  className={`px-3 py-1.5 text-xs font-bold rounded-xl whitespace-nowrap border transition-colors cursor-pointer touch-manipulation ${
-                    isActive
-                      ? 'bg-gray-900 text-white border-gray-900'
-                      : `${getCategoryBadgeStyle(cat)} hover:opacity-85`
-                  }`}
+                  className={`px-3 py-1.5 text-xs font-bold rounded-xl whitespace-nowrap border transition-colors cursor-pointer touch-manipulation ${isActive
+                    ? 'bg-gray-900 text-white border-gray-900'
+                    : `${getCategoryBadgeStyle(cat)} hover:opacity-85`
+                    }`}
                 >
                   {cat} ({count})
                 </button>
@@ -1644,135 +1643,78 @@ export default function StockSheetPage() {
                         const rowBg = visualRowIdx % 2 === 1 ? 'bg-[#FAF7F0]' : 'bg-[#FFFDF9]';
                         return (
                           <tr key={row._id} className={`${rowBg} group`}>
-                        {/* Frozen ITEM */}
-                        <td
-                          className={`sticky left-0 z-10 ${rowBg} w-[112px] min-w-[112px] max-w-[112px] sm:w-[164px] sm:min-w-[164px] sm:max-w-[164px] px-1.5 sm:px-2.5 py-2 font-bold text-[11px] sm:text-xs text-slate-900 border-b border-r border-slate-400`}
-                        >
-                          <div className="flex items-center justify-between gap-0.5 sm:gap-1">
-                            <button
-                              type="button"
-                              onClick={() => openEditRowModal(row)}
-                              className="truncate text-left hover:text-[#C0181A] transition-colors cursor-pointer min-w-0 flex-1 touch-manipulation"
-                              title={`Edit ${row.itemName} (name, portion/unit, quantity, tag, date)`}
+                            {/* Frozen ITEM */}
+                            <td
+                              className={`sticky left-0 z-10 ${rowBg} w-[112px] min-w-[112px] max-w-[112px] sm:w-[164px] sm:min-w-[164px] sm:max-w-[164px] px-1.5 sm:px-2.5 py-2 font-bold text-[11px] sm:text-xs text-slate-900 border-b border-r border-slate-400`}
                             >
-                              {row.itemName}
-                            </button>
-                            <div className="flex items-center shrink-0">
-                              <button
-                                type="button"
-                                onClick={() => openEditRowModal(row)}
-                                className="p-1 text-slate-400 hover:text-slate-800 rounded cursor-pointer touch-manipulation"
-                                title={`Edit ${row.itemName}`}
-                                aria-label={`Edit ${row.itemName}`}
-                              >
-                                <Pencil className="w-3 h-3" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => void handleDeleteRow(row)}
-                                className="p-1 text-slate-400 hover:text-red-600 rounded cursor-pointer touch-manipulation"
-                                title={`Delete ${row.itemName}`}
-                                aria-label={`Remove ${row.itemName}`}
-                              >
-                                <Trash2 className="w-3 h-3" />
-                              </button>
-                            </div>
-                          </div>
-                        </td>
-
-                        {/* Frozen QUANTITY (shows live remaining balance, and original added qty below when used) */}
-                        <td
-                          className={`sticky left-[112px] sm:left-[164px] z-10 ${rowBg} w-[74px] min-w-[74px] max-w-[74px] sm:w-[108px] sm:min-w-[108px] sm:max-w-[108px] px-1.5 sm:px-3 py-1.5 font-medium text-[11px] sm:text-xs text-slate-800 border-b border-r border-slate-400 whitespace-nowrap`}
-                        >
-                          {(() => {
-                            const { totalUsed, balance } = calculateRowUsageAndBalance(row);
-                            return (
-                              <button
-                                type="button"
-                                onClick={() => openEditRowModal(row)}
-                                className="flex flex-col leading-tight min-w-0 w-full text-left cursor-pointer touch-manipulation"
-                                title="Tap to edit quantity or portion/unit"
-                              >
-                                <span
-                                  className={`font-bold truncate ${balance <= 0
-                                    ? 'text-red-600'
-                                    : totalUsed > 0
-                                      ? 'text-emerald-800'
-                                      : 'text-slate-900'
-                                    }`}
+                              <div className="flex items-center justify-between gap-0.5 sm:gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => openEditRowModal(row)}
+                                  className="truncate text-left hover:text-[#C0181A] transition-colors cursor-pointer min-w-0 flex-1 touch-manipulation"
+                                  title={`Edit ${row.itemName} (name, portion/unit, quantity, tag, date)`}
                                 >
-                                  {formatQuantityWithUnit(balance, row.unit)}
-                                </span>
-                                {totalUsed > 0 && (
-                                  <span className="text-[9px] sm:text-[10px] text-slate-400 font-medium truncate">
-                                    of {formatQuantityWithUnit(row.openingQuantity, row.unit)}
-                                  </span>
-                                )}
-                              </button>
-                            );
-                          })()}
-                        </td>
+                                  {row.itemName}
+                                </button>
+                                <div className="flex items-center shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => openEditRowModal(row)}
+                                    className="p-1 text-slate-400 hover:text-slate-800 rounded cursor-pointer touch-manipulation"
+                                    title={`Edit ${row.itemName}`}
+                                    aria-label={`Edit ${row.itemName}`}
+                                  >
+                                    <Pencil className="w-3 h-3" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleDeleteRow(row)}
+                                    className="p-1 text-slate-400 hover:text-red-600 rounded cursor-pointer touch-manipulation"
+                                    title={`Delete ${row.itemName}`}
+                                    aria-label={`Remove ${row.itemName}`}
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                  </button>
+                                </div>
+                              </div>
+                            </td>
 
-                        {/* Frozen Date (d/m/yy) */}
-                        <td
-                          className={`sticky left-[186px] sm:left-[272px] z-10 ${rowBg} w-[62px] min-w-[62px] max-w-[62px] sm:w-[78px] sm:min-w-[78px] sm:max-w-[78px] px-1 sm:px-1.5 py-2 text-center font-medium text-[11px] sm:text-xs text-slate-800 border-b border-r-2 border-slate-700 shadow-[4px_0_8px_-4px_rgba(15,23,42,0.18)] whitespace-nowrap`}
-                        >
-                          {editingDateRowId === row._id ? (
-                            <input
-                              type="text"
-                              defaultValue={formatDateInputDDMMYYYY(row.receivedDate)}
-                              placeholder="dd/mm/yyyy"
-                              autoFocus
-                              onBlur={(e) => void handleUpdateRowDate(row._id, e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') {
-                                  void handleUpdateRowDate(
-                                    row._id,
-                                    (e.target as HTMLInputElement).value
-                                  );
-                                } else if (e.key === 'Escape') {
-                                  setEditingDateRowId(null);
-                                }
-                              }}
-                              className="w-[58px] sm:w-[70px] text-center text-[10px] font-semibold border border-[#C0181A] rounded px-0.5 py-0.5 bg-white outline-none"
-                            />
-                          ) : (
-                            <div className="inline-flex items-center justify-center gap-0.5 sm:gap-1">
-                              <span
-                                title={
-                                  row.deliveries && row.deliveries.length > 1
-                                    ? `Stock-in log: ${row.deliveries
-                                      .map(
-                                        (d) =>
-                                          `${formatReceiptDate(d.receivedDate)} (+${formatQuantityWithUnit(d.quantity, row.unit)})`
-                                      )
-                                      .join(', ')}`
-                                    : formatReceiptDate(row.receivedDate)
-                                }
-                              >
-                                {formatReceiptDate(row.receivedDate)}
-                              </span>
-                              {row.deliveries && row.deliveries.length > 1 && (
-                                <span className="text-[9px] font-black px-1 rounded bg-amber-100 text-amber-900">
-                                  +{row.deliveries.length - 1}
-                                </span>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => setEditingDateRowId(row._id)}
-                                className="opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 text-slate-400 hover:text-slate-700 cursor-pointer touch-manipulation"
-                                title="Edit receipt date"
-                                aria-label={`Edit receipt date for ${row.itemName}`}
-                              >
-                                <Pencil className="w-2.5 h-2.5" />
-                              </button>
-                            </div>
-                          )}
-                        </td>
+                            {/* Frozen QUANTITY (shows live remaining balance, and original added qty below when used) */}
+                            <td
+                              className={`sticky left-[112px] sm:left-[164px] z-10 ${rowBg} w-[74px] min-w-[74px] max-w-[74px] sm:w-[108px] sm:min-w-[108px] sm:max-w-[108px] px-1.5 sm:px-3 py-1.5 font-medium text-[11px] sm:text-xs text-slate-800 border-b border-r border-slate-400 whitespace-nowrap`}
+                            >
+                              {(() => {
+                                const { totalUsed, balance } = calculateRowUsageAndBalance(row);
+                                return (
+                                  <button
+                                    type="button"
+                                    onClick={() => openEditRowModal(row)}
+                                    className="flex flex-col leading-tight min-w-0 w-full text-left cursor-pointer touch-manipulation"
+                                    title="Tap to edit quantity or portion/unit"
+                                  >
+                                    <span
+                                      className={`font-bold truncate ${balance <= 0
+                                        ? 'text-red-600'
+                                        : totalUsed > 0
+                                          ? 'text-emerald-800'
+                                          : 'text-slate-900'
+                                        }`}
+                                    >
+                                      {formatQuantityWithUnit(balance, row.unit)}
+                                    </span>
+                                    {totalUsed > 0 && (
+                                      <span className="text-[9px] sm:text-[10px] text-slate-400 font-medium truncate">
+                                        of {formatQuantityWithUnit(row.openingQuantity, row.unit)}
+                                      </span>
+                                    )}
+                                  </button>
+                                );
+                              })()}
+                            </td>
 
                             {/* Frozen Date (d/m/yy) */}
                             <td
-                              className={`sticky left-[172px] sm:left-[248px] z-10 ${rowBg} w-[64px] min-w-[64px] max-w-[64px] sm:w-[78px] sm:min-w-[78px] sm:max-w-[78px] px-1 sm:px-1.5 py-2 text-center font-medium text-[11px] sm:text-xs text-slate-800 border-b border-r-2 border-slate-700 shadow-[4px_0_8px_-4px_rgba(15,23,42,0.18)] whitespace-nowrap`}
+                              className={`sticky left-[186px] sm:left-[272px] z-10 ${rowBg} w-[62px] min-w-[62px] max-w-[62px] sm:w-[78px] sm:min-w-[78px] sm:max-w-[78px] px-1 sm:px-1.5 py-2 text-center font-medium text-[11px] sm:text-xs text-slate-800 border-b border-r-2 border-slate-700 shadow-[4px_0_8px_-4px_rgba(15,23,42,0.18)] whitespace-nowrap`}
                             >
                               {editingDateRowId === row._id ? (
                                 <input
@@ -1827,7 +1769,7 @@ export default function StockSheetPage() {
                               )}
                             </td>
 
-                            {/* Day cells 1..daysInMonth (direct Excel-like inputs) */}
+                        {/* Day cells 1..daysInMonth (direct Excel-like inputs) */}
                             {monthDays.map((day) => {
                               const status = getDayCellStatus(
                                 row.monthKey,
@@ -2361,11 +2303,10 @@ export default function StockSheetPage() {
                           categoryTouchedRef.current = true;
                           setNewCategory(cat);
                         }}
-                        className={`px-3 py-1.5 text-xs font-bold rounded-xl border transition-all cursor-pointer touch-manipulation ${
-                          selected
-                            ? 'bg-gray-900 text-white border-gray-900 shadow-2xs'
-                            : `${getCategoryBadgeStyle(cat)} hover:opacity-85`
-                        }`}
+                        className={`px-3 py-1.5 text-xs font-bold rounded-xl border transition-all cursor-pointer touch-manipulation ${selected
+                          ? 'bg-gray-900 text-white border-gray-900 shadow-2xs'
+                          : `${getCategoryBadgeStyle(cat)} hover:opacity-85`
+                          }`}
                       >
                         {cat}
                       </button>
